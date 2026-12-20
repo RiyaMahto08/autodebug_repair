@@ -270,7 +270,13 @@ public class AutoDebugServer implements Runnable {
                 }
                 BugReport report = reportOpt.get();
                 RepairEngine.RepairResult res = server.repairEngine.repair(report, null);
-                out.println("200 REPAIR_COMPLETE SessionId=" + sessionId + " Attempted=" + res.attempted() + " Succeeded=" + res.succeeded() + " Failed=" + res.failed());
+                server.sessionDAO.saveRepairState(sessionId, report);
+                String repRoot = report.getRepairedRoot() != null ? report.getRepairedRoot().toString() : "NONE";
+                out.println("200 REPAIR_COMPLETE SessionId=" + sessionId
+                        + " Attempted=" + res.attempted()
+                        + " Succeeded=" + res.succeeded()
+                        + " Failed=" + res.failed()
+                        + " RepairedRoot=" + repRoot);
             } catch (Exception e) {
                 out.println("500 REPAIR_ERROR " + e.getMessage());
             }
@@ -289,8 +295,12 @@ public class AutoDebugServer implements Runnable {
                 }
                 BugReport report = reportOpt.get();
                 VerificationEngine.VerificationResult ver = server.verifier.verify(report);
-                server.verificationDAO.saveVerification(sessionId, ver);
-                out.println("200 VERIFY_COMPLETE Verified=" + (ver.isFullyVerified() ? "PASSED" : "FAILED") + " Compilation=" + (ver.compilationPassed() ? "Passed" : "Failed") + " Tests=" + (ver.testsPassed() ? "Passed" : "Failed") + " Details=" + ver.details());
+                server.sessionDAO.saveVerificationState(sessionId, report, ver, server.verificationDAO);
+                out.println("200 VERIFY_COMPLETE Verified=" + (ver.isFullyVerified() ? "PASSED" : "FAILED")
+                        + " VerifiedCount=" + report.countVerified()
+                        + " Compilation=" + (ver.compilationPassed() ? "Passed" : "Failed")
+                        + " Tests=" + (ver.testsPassed() ? "Passed" : "Failed")
+                        + " Details=" + ver.details());
             } catch (Exception e) {
                 out.println("500 VERIFICATION_ERROR " + e.getMessage());
             }

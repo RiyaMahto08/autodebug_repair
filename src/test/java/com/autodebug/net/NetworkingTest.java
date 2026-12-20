@@ -8,7 +8,9 @@ import org.junit.jupiter.api.Test;
 import java.io.IOException;
 import java.net.InetAddress;
 import java.net.ServerSocket;
+import java.nio.file.Files;
 import java.nio.file.Path;
+import java.util.Comparator;
 
 import static org.junit.jupiter.api.Assertions.*;
 
@@ -103,13 +105,35 @@ class NetworkingTest {
             String issuesResponse = client.getIssues(sessionId);
             assertTrue(issuesResponse.startsWith("200 ISSUES"), "Expected ISSUES, got: " + issuesResponse);
 
-            // Test REPAIR
+            // Verify BEFORE repair must refuse (no repairedRoot) and never test original files
+            String earlyVerify = client.requestVerify(sessionId);
+            assertTrue(earlyVerify.startsWith("200 VERIFY_COMPLETE"), "Expected VERIFY_COMPLETE, got: " + earlyVerify);
+            assertTrue(earlyVerify.contains("Verified=FAILED"), "Must fail without repair state: " + earlyVerify);
+            assertTrue(earlyVerify.contains("repairedRoot"), "Must explain missing repairedRoot: " + earlyVerify);
+
+            // Test REPAIR (persists repairedRoot, appliedChanges, and repaired flags)
             String repairResponse = client.requestRepair(sessionId);
             assertTrue(repairResponse.startsWith("200 REPAIR_COMPLETE"), "Expected REPAIR_COMPLETE, got: " + repairResponse);
+            assertTrue(repairResponse.contains("RepairedRoot="), "Expected RepairedRoot token: " + repairResponse);
+            String repairedRootStr = repairResponse.substring(repairResponse.indexOf("RepairedRoot=") + "RepairedRoot=".length()).trim();
+            Path repairedRoot = Path.of(repairedRootStr);
+            assertNotEquals(demoPath.normalize(), repairedRoot.toAbsolutePath().normalize());
 
-            // Test VERIFY
-            String verifyResponse = client.requestVerify(sessionId);
-            assertTrue(verifyResponse.startsWith("200 VERIFY_COMPLETE"), "Expected VERIFY_COMPLETE, got: " + verifyResponse);
+            try {
+                // Test VERIFY (reloads persisted repairedRoot and verifies the isolated copy)
+                String verifyResponse = client.requestVerify(sessionId);
+                assertTrue(verifyResponse.startsWith("200 VERIFY_COMPLETE"), "Expected VERIFY_COMPLETE, got: " + verifyResponse);
+                assertTrue(verifyResponse.contains("Verified=PASSED"), "Expected Verified=PASSED, got: " + verifyResponse);
+                assertTrue(verifyResponse.contains("VerifiedCount=3"), "Expected VerifiedCount=3, got: " + verifyResponse);
+            } finally {
+                if (Files.exists(repairedRoot)) {
+                    try (var stream = Files.walk(repairedRoot)) {
+                        stream.sorted(Comparator.reverseOrder()).forEach(p -> {
+                            try { Files.deleteIfExists(p); } catch (IOException ignored) {}
+                        });
+                    } catch (IOException ignored) {}
+                }
+            }
         }
     }
 

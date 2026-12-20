@@ -46,14 +46,13 @@ public class RepairServlet extends HttpServlet {
 
             BugReport report = reportOpt.get();
 
-            // Run isolated auto-repair
+            // Run isolated auto-repair and persist repair state
             RepairEngine.RepairResult repairResult = repairEngine.repair(report, null);
+            sessionDAO.saveRepairState(sessionId, report);
 
-            // Run compilation & test verification
+            // Run compilation & test verification and persist verification state
             VerificationEngine.VerificationResult verResult = verifier.verify(report);
-
-            // Store verification in database
-            verificationDAO.saveVerification(sessionId, verResult);
+            sessionDAO.saveVerificationState(sessionId, report, verResult, verificationDAO);
 
             HttpSession session = req.getSession(true);
             session.setAttribute("flashMessage", String.format(

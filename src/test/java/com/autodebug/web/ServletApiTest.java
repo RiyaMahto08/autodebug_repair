@@ -1,6 +1,7 @@
 package com.autodebug.web;
 
 import com.autodebug.web.servlet.AutoDebugRestServlet;
+import com.fasterxml.jackson.databind.ObjectMapper;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.DisplayName;
 import org.junit.jupiter.api.Test;
@@ -8,7 +9,14 @@ import org.springframework.mock.web.MockHttpServletRequest;
 import org.springframework.mock.web.MockHttpServletResponse;
 import org.springframework.mock.web.MockServletConfig;
 
+import java.io.IOException;
+import java.nio.file.Files;
 import java.nio.file.Path;
+import java.util.Comparator;
+import java.util.List;
+import java.util.Map;
+import java.util.Set;
+import java.util.stream.Collectors;
 
 import static org.junit.jupiter.api.Assertions.*;
 
@@ -84,6 +92,85 @@ class ServletApiTest {
         servlet.service(req, resp);
 
         assertEquals(404, resp.getStatus());
+    }
+
+    @Test
+    @DisplayName("Servlet: Separate POST /scan -> POST /repair/{id} -> POST /verify/{id} requests persist repair state")
+    @SuppressWarnings("unchecked")
+    void testSeparateServletScanRepairVerifyWorkflow() throws Exception {
+        ObjectMapper mapper = new ObjectMapper();
+        Path demo = Path.of("demo_project").toAbsolutePath().normalize();
+
+        // 1. Scan
+        MockHttpServletRequest scanReq = new MockHttpServletRequest("POST", "/servlet/api/scan");
+        scanReq.setPathInfo("/scan");
+        scanReq.setContent(("{\"projectPath\": \"" + demo.toString().replace("\\", "\\\\") + "\"}").getBytes());
+        MockHttpServletResponse scanResp = new MockHttpServletResponse();
+        servlet.service(scanReq, scanResp);
+        assertEquals(201, scanResp.getStatus());
+        String sessionId = (String) mapper.readValue(scanResp.getContentAsString(), Map.class).get("sessionId");
+        assertNotNull(sessionId);
+
+        // Premature verify must return 409 Conflict (never verifies original directory)
+        MockHttpServletRequest earlyVerifyReq = new MockHttpServletRequest("POST", "/servlet/api/verify/" + sessionId);
+        earlyVerifyReq.setPathInfo("/verify/" + sessionId);
+        MockHttpServletResponse earlyVerifyResp = new MockHttpServletResponse();
+        servlet.service(earlyVerifyReq, earlyVerifyResp);
+        assertEquals(409, earlyVerifyResp.getStatus());
+        assertTrue(earlyVerifyResp.getContentAsString().contains("\"verified\":false"));
+
+        // 2. Repair
+        MockHttpServletRequest repairReq = new MockHttpServletRequest("POST", "/servlet/api/repair/" + sessionId);
+        repairReq.setPathInfo("/repair/" + sessionId);
+        MockHttpServletResponse repairResp = new MockHttpServletResponse();
+        servlet.service(repairReq, repairResp);
+        assertEquals(200, repairResp.getStatus());
+        Map<String, Object> repairJson = mapper.readValue(repairResp.getContentAsString(), Map.class);
+        String repairedRootStr = (String) repairJson.get("repairedRoot");
+        assertNotNull(repairedRootStr);
+        Path repairedRoot = Path.of(repairedRootStr);
+        assertNotEquals(demo, repairedRoot.toAbsolutePath().normalize());
+
+        try {
+            // 3. Verify
+            MockHttpServletRequest verifyReq = new MockHttpServletRequest("POST", "/servlet/api/verify/" + sessionId);
+            verifyReq.setPathInfo("/verify/" + sessionId);
+            MockHttpServletResponse verifyResp = new MockHttpServletResponse();
+            servlet.service(verifyReq, verifyResp);
+            assertEquals(200, verifyResp.getStatus());
+            Map<String, Object> verifyJson = mapper.readValue(verifyResp.getContentAsString(), Map.class);
+            assertEquals(Boolean.TRUE, verifyJson.get("verified"), "Details: " + verifyJson.get("details"));
+            assertEquals(3, ((Number) verifyJson.get("verifiedCount")).intValue());
+            assertEquals(repairedRootStr, verifyJson.get("repairedRoot"));
+
+            // 4. Reload GET /scans/{id} and verify issue IDs match appliedChanges
+            MockHttpServletRequest getReq = new MockHttpServletRequest("GET", "/servlet/api/scans/" + sessionId);
+            getReq.setPathInfo("/scans/" + sessionId);
+            MockHttpServletResponse getResp = new MockHttpServletResponse();
+            servlet.service(getReq, getResp);
+            assertEquals(200, getResp.getStatus());
+            Map<String, Object> scanJson = mapper.readValue(getResp.getContentAsString(), Map.class);
+            assertEquals(repairedRootStr, scanJson.get("repairedRoot"));
+            List<Map<String, Object>> issues = (List<Map<String, Object>>) scanJson.get("issues");
+            List<Map<String, Object>> changes = (List<Map<String, Object>>) scanJson.get("appliedChanges");
+            Set<String> issueIds = issues.stream().map(i -> (String) i.get("id")).collect(Collectors.toSet());
+            assertEquals(3, changes.size());
+            for (Map<String, Object> change : changes) {
+                assertTrue(issueIds.contains(change.get("issueId")),
+                        "Persisted RepairChange.issueId must match reloaded BugIssue.id");
+            }
+        } finally {
+            deleteTempDir(repairedRoot);
+        }
+    }
+
+    private static void deleteTempDir(Path dir) {
+        if (dir == null || !Files.exists(dir)) return;
+        try (var stream = Files.walk(dir)) {
+            stream.sorted(Comparator.reverseOrder()).forEach(p -> {
+                try { Files.deleteIfExists(p); } catch (IOException ignored) {}
+            });
+        } catch (IOException ignored) {}
     }
 }
 

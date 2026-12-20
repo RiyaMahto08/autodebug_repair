@@ -6,7 +6,8 @@ import com.autodebug.model.RepairChange;
 import com.autodebug.repair.strategy.EmptyCatchRepairStrategy;
 import com.autodebug.repair.strategy.RepairStrategy;
 import com.autodebug.repair.strategy.StringComparisonRepairStrategy;
-import com.github.javaparser.StaticJavaParser;
+import com.autodebug.util.JavaParserFactory;
+import com.github.javaparser.ParseResult;
 import com.github.javaparser.ast.CompilationUnit;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
@@ -34,6 +35,15 @@ public class DefaultRepairEngine implements RepairEngine {
 
     private static final Logger log = LoggerFactory.getLogger(DefaultRepairEngine.class);
 
+    private static final Set<String> EXCLUDED_DIRS = Set.of(
+            "target", ".git", ".svn", ".idea", ".vscode",
+            "build", "out", "node_modules", "data"
+    );
+
+    private static final List<String> EXCLUDED_FILE_SUFFIXES = List.of(
+            ".mv.db", ".trace.db", ".lock.db", ".h2.db"
+    );
+
     private final List<RepairStrategy> strategies;
 
     public DefaultRepairEngine() {
@@ -55,13 +65,21 @@ public class DefaultRepairEngine implements RepairEngine {
         }
 
         Path originalRoot = report.getProjectRoot().toAbsolutePath().normalize();
+        log.info("Starting repair for original project: {} (JavaParser language level: {})",
+                originalRoot, JavaParserFactory.LANGUAGE_LEVEL);
+
+        // Reset any previous isolated copy reference before attempting a new copy
+        report.setRepairedRoot(null);
+
         Path isolatedRoot;
         try {
             isolatedRoot = createIsolatedWorkingCopy(originalRoot);
             report.setRepairedRoot(isolatedRoot);
-            log.info("Created isolated working copy at: {}", isolatedRoot);
+            log.info("Created isolated working copy at: {} (original preserved at: {})",
+                    isolatedRoot, originalRoot);
         } catch (IOException e) {
-            log.error("Failed to create isolated working copy: {}", e.getMessage(), e);
+            log.error("Failed to create isolated working copy from '{}' — aborting repairs: {}",
+                    originalRoot, e.getMessage(), e);
             return new RepairResult(report.getTotalIssues(), 0, report.getTotalIssues());
         }
 
@@ -93,7 +111,19 @@ public class DefaultRepairEngine implements RepairEngine {
 
             CompilationUnit cu;
             try {
-                cu = StaticJavaParser.parse(isolatedFile);
+                ParseResult<CompilationUnit> parseResult = JavaParserFactory.createParser().parse(isolatedFile);
+                if (!parseResult.isSuccessful() || parseResult.getResult().isEmpty()) {
+                    log.warn("Could not parse file in isolated copy {} (language level {}): {}",
+                            isolatedFile, JavaParserFactory.LANGUAGE_LEVEL, parseResult.getProblems());
+                    for (BugIssue issue : issues) {
+                        attempted++;
+                        failed++;
+                        issue.setRepaired(false);
+                        if (listener != null) listener.onRepairAttempt(issue, false);
+                    }
+                    continue;
+                }
+                cu = parseResult.getResult().get();
             } catch (Exception e) {
                 log.warn("Could not parse file in isolated copy {}: {}", isolatedFile, e.getMessage());
                 for (BugIssue issue : issues) {
@@ -116,12 +146,20 @@ public class DefaultRepairEngine implements RepairEngine {
                         .findFirst()
                         .orElse(null);
 
+                log.info("Repair attempt {}/{} for issue {} [{} @ {}:{}] using strategy: {}",
+                        attempted, report.getTotalIssues(), issue.getId(), issue.getCategory(),
+                        origFilePathStr, issue.getLineNumber(),
+                        matchedStrategy != null ? matchedStrategy.getName() : "NONE");
+
                 if (matchedStrategy != null) {
                     try {
                         Optional<RepairChange> changeOpt = matchedStrategy.applyRepair(cu, issue, isolatedFile);
                         if (changeOpt.isPresent()) {
-                            report.addAppliedChange(changeOpt.get());
+                            RepairChange change = changeOpt.get();
+                            report.addAppliedChange(change);
                             repairedThis = true;
+                            log.info("Repair edit succeeded for issue {} at {}:{} — {}",
+                                    issue.getId(), change.filePath(), change.lineNumber(), change.description());
                         } else {
                             log.warn("Strategy {} could not find matching code to repair for issue {}",
                                     matchedStrategy.getName(), issue.getId());
@@ -188,37 +226,109 @@ public class DefaultRepairEngine implements RepairEngine {
 
     /**
      * Copies the original project directory tree to a new temporary isolated folder,
-     * skipping target directories, .git, and common build outputs.
+     * skipping generated/runtime directories and embedded H2 database files while
+     * preserving {@code pom.xml}, {@code src/}, configuration files, and resources.
      */
     private Path createIsolatedWorkingCopy(Path sourceRoot) throws IOException {
         Path tempDir = Files.createTempDirectory("autodebug-repaired-");
+        List<String> excludedDirs = new ArrayList<>();
+        List<String> excludedFiles = new ArrayList<>();
 
-        Files.walkFileTree(sourceRoot, new SimpleFileVisitor<>() {
-            @Override
-            public FileVisitResult preVisitDirectory(Path dir, BasicFileAttributes attrs) throws IOException {
-                String name = dir.getFileName() != null ? dir.getFileName().toString() : "";
-                if (name.equals("target") || name.equals(".git") || name.equals(".svn")
-                        || name.equals(".idea") || name.equals(".vscode")
-                        || name.equals("build") || name.equals("out") || name.equals("node_modules")) {
-                    return FileVisitResult.SKIP_SUBTREE;
+        log.info("Copying project from '{}' to isolated working copy '{}'", sourceRoot, tempDir);
+
+        try {
+            Files.walkFileTree(sourceRoot, new SimpleFileVisitor<>() {
+                @Override
+                public FileVisitResult preVisitDirectory(Path dir, BasicFileAttributes attrs) throws IOException {
+                    if (!dir.equals(sourceRoot) && isExcludedDirectory(dir)) {
+                        String rel = sourceRoot.relativize(dir).toString();
+                        excludedDirs.add(rel);
+                        log.info("Excluding directory from isolated copy: {}", rel);
+                        return FileVisitResult.SKIP_SUBTREE;
+                    }
+                    Path rel = sourceRoot.relativize(dir);
+                    Path targetDir = tempDir.resolve(rel);
+                    if (!Files.exists(targetDir)) {
+                        Files.createDirectories(targetDir);
+                    }
+                    return FileVisitResult.CONTINUE;
                 }
-                Path rel = sourceRoot.relativize(dir);
-                Path targetDir = tempDir.resolve(rel);
-                if (!Files.exists(targetDir)) {
-                    Files.createDirectories(targetDir);
+
+                @Override
+                public FileVisitResult visitFile(Path file, BasicFileAttributes attrs) throws IOException {
+                    if (isExcludedFile(file)) {
+                        String rel = sourceRoot.relativize(file).toString();
+                        excludedFiles.add(rel);
+                        log.info("Excluding file from isolated copy: {}", rel);
+                        return FileVisitResult.CONTINUE;
+                    }
+                    Path rel = sourceRoot.relativize(file);
+                    Path targetFile = tempDir.resolve(rel);
+                    try {
+                        Files.copy(file, targetFile, StandardCopyOption.REPLACE_EXISTING);
+                    } catch (IOException copyEx) {
+                        log.error("Failed to copy '{}' to '{}': {}", file, targetFile, copyEx.getMessage());
+                        throw new IOException("Failed to copy project file '" + rel
+                                + "' (" + file + " -> " + targetFile + "): " + copyEx.getMessage(), copyEx);
+                    }
+                    return FileVisitResult.CONTINUE;
                 }
-                return FileVisitResult.CONTINUE;
-            }
 
-            @Override
-            public FileVisitResult visitFile(Path file, BasicFileAttributes attrs) throws IOException {
-                Path rel = sourceRoot.relativize(file);
-                Path targetFile = tempDir.resolve(rel);
-                Files.copy(file, targetFile, StandardCopyOption.REPLACE_EXISTING);
-                return FileVisitResult.CONTINUE;
-            }
-        });
+                @Override
+                public FileVisitResult visitFileFailed(Path file, IOException exc) throws IOException {
+                    if (isExcludedFile(file)) {
+                        String rel = sourceRoot.relativize(file).toString();
+                        excludedFiles.add(rel);
+                        log.info("Excluding inaccessible runtime/DB file from isolated copy: {}", rel);
+                        return FileVisitResult.CONTINUE;
+                    }
+                    log.error("Failed to access '{}' while copying to isolated directory '{}': {}",
+                            file, tempDir, exc.getMessage());
+                    throw exc;
+                }
+            });
+        } catch (IOException e) {
+            deleteRecursivelyQuietly(tempDir);
+            throw e;
+        }
 
+        log.info("Isolated working copy ready: '{}' | Excluded directories ({}): {} | Excluded files ({}): {}",
+                tempDir, excludedDirs.size(), excludedDirs, excludedFiles.size(), excludedFiles);
         return tempDir;
+    }
+
+    static boolean isExcludedDirectory(Path dir) {
+        if (dir == null || dir.getFileName() == null) {
+            return false;
+        }
+        String name = dir.getFileName().toString().toLowerCase(Locale.ROOT);
+        return EXCLUDED_DIRS.contains(name);
+    }
+
+    static boolean isExcludedFile(Path file) {
+        if (file == null || file.getFileName() == null) {
+            return false;
+        }
+        String name = file.getFileName().toString().toLowerCase(Locale.ROOT);
+        for (String suffix : EXCLUDED_FILE_SUFFIXES) {
+            if (name.endsWith(suffix)) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    private static void deleteRecursivelyQuietly(Path dir) {
+        try (var stream = Files.walk(dir)) {
+            stream.sorted(Comparator.reverseOrder()).forEach(path -> {
+                try {
+                    Files.deleteIfExists(path);
+                } catch (IOException ignored) {
+                    // Best-effort cleanup of failed temp copy
+                }
+            });
+        } catch (IOException ignored) {
+            // Best-effort cleanup of failed temp copy
+        }
     }
 }

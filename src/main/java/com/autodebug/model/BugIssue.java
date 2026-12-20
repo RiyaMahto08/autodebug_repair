@@ -57,6 +57,32 @@ public final class BugIssue {
     private boolean verified;
 
     /**
+     * Full constructor preserving an existing identity and timestamp (used when
+     * hydrating persisted issues from the database).
+     */
+    public BugIssue(String id,
+                    Severity severity,
+                    Category category,
+                    SourceType sourceType,
+                    String filePath,
+                    int lineNumber,
+                    String description,
+                    String suggestedFix,
+                    Instant detectedAt) {
+        this.id           = (id != null && !id.isBlank()) ? id : UUID.randomUUID().toString();
+        this.severity     = severity;
+        this.category     = category;
+        this.sourceType   = sourceType;
+        this.filePath     = filePath;
+        this.lineNumber   = lineNumber;
+        this.description  = description;
+        this.suggestedFix = suggestedFix;
+        this.detectedAt   = detectedAt != null ? detectedAt : Instant.now();
+        this.repaired     = false;
+        this.verified     = false;
+    }
+
+    /**
      * Full constructor (used internally and by detectors that set the source type).
      */
     public BugIssue(Severity severity,
@@ -66,17 +92,8 @@ public final class BugIssue {
                     int lineNumber,
                     String description,
                     String suggestedFix) {
-        this.id          = UUID.randomUUID().toString();
-        this.severity    = severity;
-        this.category    = category;
-        this.sourceType  = sourceType;
-        this.filePath    = filePath;
-        this.lineNumber  = lineNumber;
-        this.description = description;
-        this.suggestedFix = suggestedFix;
-        this.detectedAt  = Instant.now();
-        this.repaired    = false;
-        this.verified    = false;
+        this(UUID.randomUUID().toString(), severity, category, sourceType,
+                filePath, lineNumber, description, suggestedFix, Instant.now());
     }
 
     /**

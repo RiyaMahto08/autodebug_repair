@@ -53,36 +53,59 @@ public class DefaultVerificationEngine implements VerificationEngine {
             return new VerificationResult(false, false, 0, 0, "No BugReport provided for verification");
         }
 
-        Path targetRoot = report.getRepairedRoot() != null
-                ? report.getRepairedRoot()
-                : report.getProjectRoot();
+        Path originalRoot = report.getProjectRoot() != null
+                ? report.getProjectRoot().toAbsolutePath().normalize()
+                : null;
+        Path repairedRoot = report.getRepairedRoot() != null
+                ? report.getRepairedRoot().toAbsolutePath().normalize()
+                : null;
 
-        if (targetRoot == null || !Files.isDirectory(targetRoot)) {
-            return new VerificationResult(false, false, 0, 0,
-                    "Target directory does not exist: " + targetRoot);
+        log.info("Verification requested. Original project root: {} | Repaired working copy: {}",
+                originalRoot, repairedRoot);
+
+        if (repairedRoot == null) {
+            String msg = "Verification failed: no isolated repaired working copy (repairedRoot) is available. "
+                    + "Refusing to fall back to the original project directory: " + originalRoot;
+            log.error(msg);
+            markIssuesVerified(report, false);
+            return new VerificationResult(false, false, 0, 0, msg);
         }
 
-        log.info("Starting verification on target directory: {}", targetRoot);
+        if (originalRoot != null && repairedRoot.equals(originalRoot)) {
+            String msg = "Verification failed: repairedRoot points to the original project directory ("
+                    + originalRoot + "). Refusing to run verification against original files.";
+            log.error(msg);
+            markIssuesVerified(report, false);
+            return new VerificationResult(false, false, 0, 0, msg);
+        }
 
-        boolean isMaven = Files.isRegularFile(targetRoot.resolve("pom.xml"));
+        if (!Files.isDirectory(repairedRoot)) {
+            String msg = "Verification target directory does not exist: " + repairedRoot;
+            log.error(msg);
+            markIssuesVerified(report, false);
+            return new VerificationResult(false, false, 0, 0, msg);
+        }
+
+        log.info("Starting verification strictly on isolated repaired copy: {}", repairedRoot);
+
+        boolean isMaven = Files.isRegularFile(repairedRoot.resolve("pom.xml"));
         VerificationResult result;
         if (isMaven) {
-            result = verifyMavenProject(targetRoot);
+            result = verifyMavenProject(repairedRoot);
         } else {
-            result = verifyNonMavenProject(targetRoot);
+            result = verifyNonMavenProject(repairedRoot);
         }
 
         // Update issue verification states based on the actual result
-        boolean fullyVerified = result.isFullyVerified();
-        for (BugIssue issue : report.getIssues()) {
-            if (fullyVerified && issue.isRepaired()) {
-                issue.setVerified(true);
-            } else {
-                issue.setVerified(false);
-            }
-        }
+        markIssuesVerified(report, result.isFullyVerified());
 
         return result;
+    }
+
+    private void markIssuesVerified(BugReport report, boolean fullyVerified) {
+        for (BugIssue issue : report.getIssues()) {
+            issue.setVerified(fullyVerified && issue.isRepaired());
+        }
     }
 
     // ── Maven Verification ────────────────────────────────────────────────────
@@ -94,9 +117,12 @@ public class DefaultVerificationEngine implements VerificationEngine {
                     "Maven executable ('mvn' / 'mvn.cmd') could not be found on PATH");
         }
 
-        Path pomFile = projectRoot.resolve("pom.xml").toAbsolutePath();
+        Path normalizedRoot = projectRoot.toAbsolutePath().normalize();
+        Path pomFile = normalizedRoot.resolve("pom.xml").toAbsolutePath().normalize();
+        log.info("Running Maven verification with command '{}' in '{}' using pom.xml '{}'",
+                mvnCmd, normalizedRoot, pomFile);
         ProcessBuilder pb = new ProcessBuilder(mvnCmd, "test", "--batch-mode", "-f", pomFile.toString());
-        pb.directory(projectRoot.toFile());
+        pb.directory(normalizedRoot.toFile());
         pb.redirectErrorStream(true);
 
         List<String> outputLines = new ArrayList<>();
@@ -126,7 +152,8 @@ public class DefaultVerificationEngine implements VerificationEngine {
                     "Failed to launch Maven process: " + e.getMessage());
         }
 
-        log.info("Maven test execution finished with exit code {}", exitCode);
+        log.info("Maven test execution finished on '{}' (pom: '{}') with exit code {}",
+                normalizedRoot, pomFile, exitCode);
 
         // Parse Surefire reports if available
         SurefireCounts counts = parseSurefireReports(projectRoot.resolve("target/surefire-reports"));

@@ -39,6 +39,14 @@ public class RepairDAO {
         this(DatabaseManager.getInstance());
     }
 
+    public void deleteBySessionIdInTransaction(Connection conn, String sessionId) throws SQLException {
+        String sql = "DELETE FROM repair_records WHERE session_id = ?";
+        try (PreparedStatement ps = conn.prepareStatement(sql)) {
+            ps.setString(1, sessionId);
+            ps.executeUpdate();
+        }
+    }
+
     public void insertRepairChangesInTransaction(Connection conn, String sessionId, List<RepairChange> changes) throws SQLException {
         if (changes == null || changes.isEmpty()) {
             return;

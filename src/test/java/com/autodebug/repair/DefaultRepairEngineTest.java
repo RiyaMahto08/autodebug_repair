@@ -8,8 +8,12 @@ import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
 
 import java.io.IOException;
+import java.nio.channels.FileChannel;
+import java.nio.channels.FileLock;
 import java.nio.file.Files;
 import java.nio.file.Path;
+import java.nio.file.StandardOpenOption;
+import java.util.Comparator;
 
 import static org.junit.jupiter.api.Assertions.*;
 
@@ -128,6 +132,160 @@ class DefaultRepairEngineTest {
         assertEquals(1, result.failed());
         assertFalse(report.getIssues().get(0).isRepaired(), "Uncertain issues must not be marked repaired");
         assertEquals(0, report.getAppliedChanges().size());
+    }
+
+    @Test
+    @DisplayName("Excludes data/, runtime/generated dirs, and H2 database files while preserving project sources")
+    void excludesRuntimeDirsAndH2Files(@TempDir Path projectDir) throws Exception {
+        // Essential project files that MUST be preserved
+        Path pomFile = projectDir.resolve("pom.xml");
+        Path javaFile = projectDir.resolve("src/main/java/demo/App.java");
+        Path configFile = projectDir.resolve("src/main/resources/application.properties");
+        Files.createDirectories(javaFile.getParent());
+        Files.createDirectories(configFile.getParent());
+        Files.writeString(pomFile, "<project/>");
+        Files.writeString(javaFile, "package demo; public class App { public boolean ok(String s) { return s == \"ok\"; } }");
+        Files.writeString(configFile, "app.name=demo");
+
+        // Excluded directories and H2 DB files
+        Path[] excludedPaths = {
+                projectDir.resolve("data/autodebug.mv.db"),
+                projectDir.resolve("data/autodebug.trace.db"),
+                projectDir.resolve("data/autodebug.lock.db"),
+                projectDir.resolve("config/local.mv.db"),
+                projectDir.resolve("config/local.trace.db"),
+                projectDir.resolve("config/local.lock.db"),
+                projectDir.resolve("target/App.class"),
+                projectDir.resolve(".git/HEAD"),
+                projectDir.resolve("build/output.txt"),
+                projectDir.resolve("out/compiled.class")
+        };
+        for (Path p : excludedPaths) {
+            Files.createDirectories(p.getParent());
+            Files.writeString(p, "dummy");
+        }
+
+        BugReport report = scanner.scan(projectDir, null);
+        // Remove pom.xml compilation issue check interference by asserting isolated copy directly
+        RepairEngine.RepairResult result = repairEngine.repair(report, null);
+        Path isolatedRoot = report.getRepairedRoot();
+        try {
+            assertNotNull(isolatedRoot, "Isolated working copy must be created");
+            assertTrue(result.succeeded() >= 1, "String comparison repair should succeed");
+
+            // Preserved files
+            assertTrue(Files.isRegularFile(isolatedRoot.resolve("pom.xml")));
+            assertTrue(Files.isRegularFile(isolatedRoot.resolve("src/main/java/demo/App.java")));
+            assertTrue(Files.isRegularFile(isolatedRoot.resolve("src/main/resources/application.properties")));
+
+            // Excluded directories and database files
+            assertFalse(Files.exists(isolatedRoot.resolve("data")));
+            assertFalse(Files.exists(isolatedRoot.resolve("target")));
+            assertFalse(Files.exists(isolatedRoot.resolve(".git")));
+            assertFalse(Files.exists(isolatedRoot.resolve("build")));
+            assertFalse(Files.exists(isolatedRoot.resolve("out")));
+            assertFalse(Files.exists(isolatedRoot.resolve("config/local.mv.db")));
+            assertFalse(Files.exists(isolatedRoot.resolve("config/local.trace.db")));
+            assertFalse(Files.exists(isolatedRoot.resolve("config/local.lock.db")));
+        } finally {
+            deleteTempDir(isolatedRoot);
+        }
+    }
+
+    @Test
+    @DisplayName("Locked H2 database file cannot prevent isolated copying")
+    void lockedDatabaseFileDoesNotBreakCopy(@TempDir Path projectDir) throws Exception {
+        Path javaFile = projectDir.resolve("demo/LockedDemo.java");
+        Files.createDirectories(javaFile.getParent());
+        Files.writeString(javaFile, """
+                package demo;
+                public class LockedDemo {
+                    public boolean isReady(String s) {
+                        return s == "ready";
+                    }
+                }
+                """);
+
+        Path dataDb = projectDir.resolve("data/autodebug.mv.db");
+        Path rootDb = projectDir.resolve("local.mv.db");
+        Files.createDirectories(dataDb.getParent());
+        Files.writeString(dataDb, "locked-content");
+        Files.writeString(rootDb, "locked-content-root");
+
+        try (FileChannel ch1 = FileChannel.open(dataDb, StandardOpenOption.READ, StandardOpenOption.WRITE);
+             FileLock lock1 = ch1.lock();
+             FileChannel ch2 = FileChannel.open(rootDb, StandardOpenOption.READ, StandardOpenOption.WRITE);
+             FileLock lock2 = ch2.lock()) {
+
+            BugReport report = scanner.scan(projectDir, null);
+            RepairEngine.RepairResult result = repairEngine.repair(report, null);
+            Path isolatedRoot = report.getRepairedRoot();
+            try {
+                assertNotNull(isolatedRoot, "Isolated copy must succeed despite locked H2 database files");
+                assertEquals(1, result.succeeded());
+                assertFalse(Files.exists(isolatedRoot.resolve("data/autodebug.mv.db")));
+                assertFalse(Files.exists(isolatedRoot.resolve("local.mv.db")));
+            } finally {
+                deleteTempDir(isolatedRoot);
+            }
+        }
+    }
+
+    @Test
+    @DisplayName("Parses and repairs Java 17 record, text block, pattern instanceof, and switch expression files")
+    void repairsJava17SyntaxFiles(@TempDir Path projectDir) throws Exception {
+        String originalContent = """
+                package demo;
+                public class ModernJava {
+                    public record Item(String name) {}
+
+                    public String format(Object obj, String code) {
+                        String label = switch (code) {
+                            case "A", "B" -> \"\"\"
+                                    Alpha
+                                    \"\"\";
+                            default -> "Other";
+                        };
+                        if (obj instanceof String s) {
+                            try {
+                                return label + s;
+                            } catch (RuntimeException ex) {
+                            }
+                        }
+                        return label;
+                    }
+                }
+                """;
+        Path javaFile = projectDir.resolve("demo/ModernJava.java");
+        Files.createDirectories(javaFile.getParent());
+        Files.writeString(javaFile, originalContent);
+
+        BugReport report = scanner.scan(projectDir, null);
+        long parseErrors = report.getIssues().stream()
+                .filter(i -> i.getCategory() == BugIssue.Category.OTHER)
+                .count();
+        assertEquals(0, parseErrors, "Java 17 syntax must parse with zero parse errors");
+
+        RepairEngine.RepairResult result = repairEngine.repair(report, null);
+        Path isolatedRoot = report.getRepairedRoot();
+        try {
+            assertNotNull(isolatedRoot);
+            assertEquals(1, result.succeeded());
+            String repaired = Files.readString(isolatedRoot.resolve("demo/ModernJava.java"));
+            assertTrue(repaired.contains("ex.printStackTrace();"));
+            assertEquals(originalContent, Files.readString(javaFile));
+        } finally {
+            deleteTempDir(isolatedRoot);
+        }
+    }
+
+    private static void deleteTempDir(Path dir) {
+        if (dir == null || !Files.exists(dir)) return;
+        try (var stream = Files.walk(dir)) {
+            stream.sorted(Comparator.reverseOrder()).forEach(p -> {
+                try { Files.deleteIfExists(p); } catch (IOException ignored) {}
+            });
+        } catch (IOException ignored) {}
     }
 }
 

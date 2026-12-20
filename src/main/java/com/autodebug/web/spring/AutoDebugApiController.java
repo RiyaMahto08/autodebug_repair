@@ -90,9 +90,14 @@ public class AutoDebugApiController {
             Map<String, Object> data = new LinkedHashMap<>();
             data.put("sessionId", id);
             data.put("projectName", report.getProjectName());
+            data.put("projectRoot", report.getProjectRoot().toString());
+            data.put("repairedRoot", report.getRepairedRoot() != null ? report.getRepairedRoot().toString() : null);
             data.put("filesScanned", report.getFilesScanned());
             data.put("totalIssues", report.getTotalIssues());
+            data.put("repairedCount", report.countRepaired());
+            data.put("verifiedCount", report.countVerified());
             data.put("scanDurationMs", report.getScanDurationMs());
+            data.put("appliedChanges", report.getAppliedChanges());
             data.put("issues", report.getIssues());
             return ResponseEntity.ok(data);
         } catch (SQLException e) {
@@ -121,27 +126,8 @@ public class AutoDebugApiController {
         try {
             BugReport report = scanner.scan(target, (file, done, total) -> {});
 
-            String projectId = UUID.nameUUIDFromBytes(target.toString().getBytes()).toString();
-            ProjectEntity project = projectRepo.findById(projectId)
-                    .orElseGet(() -> projectRepo.save(new ProjectEntity(
-                            projectId,
-                            report.getProjectName(),
-                            target.toString(),
-                            Instant.now()
-                    )));
-
-            String sessionId = UUID.randomUUID().toString();
-            ScanSessionEntity session = new ScanSessionEntity(
-                    sessionId,
-                    project,
-                    report.getScannedAt(),
-                    report.getFilesScanned(),
-                    report.getScanDurationMs(),
-                    report.getTotalIssues(),
-                    null
-            );
-            sessionRepo.save(session);
-            sessionDAO.saveBugReport(report);
+            // Persist project, single scan session, and all issues atomically with one consistent session UUID
+            String sessionId = sessionDAO.saveBugReport(report);
 
             Map<String, Object> resp = new LinkedHashMap<>();
             resp.put("sessionId", sessionId);
@@ -153,7 +139,7 @@ public class AutoDebugApiController {
 
         } catch (Exception e) {
             return ResponseEntity.status(HttpStatus.INTERNAL_SERVER_ERROR)
-                    .body(Map.of("error", e.getMessage()));
+                    .body(Map.of("error", e.getMessage() != null ? e.getMessage() : e.getClass().getSimpleName()));
         }
     }
 
@@ -166,15 +152,20 @@ public class AutoDebugApiController {
             }
             BugReport report = reportOpt.get();
             RepairEngine.RepairResult res = repairEngine.repair(report, null);
+            sessionDAO.saveRepairState(sessionId, report);
+
             Map<String, Object> m = new LinkedHashMap<>();
-            m.put("status", "SUCCESS");
+            m.put("status", report.getRepairedRoot() != null ? "SUCCESS" : "FAILED");
             m.put("sessionId", sessionId);
             m.put("attempted", res.attempted());
             m.put("succeeded", res.succeeded());
             m.put("failed", res.failed());
+            m.put("repairedRoot", report.getRepairedRoot() != null ? report.getRepairedRoot().toString() : null);
+            m.put("appliedChangesCount", report.getAppliedChanges().size());
             return ResponseEntity.ok(m);
         } catch (Exception e) {
-            return ResponseEntity.status(HttpStatus.INTERNAL_SERVER_ERROR).build();
+            return ResponseEntity.status(HttpStatus.INTERNAL_SERVER_ERROR)
+                    .body(Map.of("error", e.getMessage() != null ? e.getMessage() : e.getClass().getSimpleName()));
         }
     }
 
@@ -186,21 +177,29 @@ public class AutoDebugApiController {
                 return ResponseEntity.notFound().build();
             }
             BugReport report = reportOpt.get();
+            boolean missingOrInvalidRoot = report.getRepairedRoot() == null
+                    || !Files.isDirectory(report.getRepairedRoot())
+                    || report.getRepairedRoot().toAbsolutePath().normalize()
+                            .equals(report.getProjectRoot().toAbsolutePath().normalize());
+
             VerificationEngine.VerificationResult ver = verifier.verify(report);
-            verificationDAO.saveVerification(sessionId, ver);
+            sessionDAO.saveVerificationState(sessionId, report, ver, verificationDAO);
 
             Map<String, Object> m = new LinkedHashMap<>();
-            m.put("status", "SUCCESS");
+            m.put("status", ver.isFullyVerified() ? "SUCCESS" : "FAILED");
             m.put("sessionId", sessionId);
+            m.put("repairedRoot", report.getRepairedRoot() != null ? report.getRepairedRoot().toString() : null);
             m.put("verified", ver.isFullyVerified());
+            m.put("verifiedCount", report.countVerified());
             m.put("compilationPassed", ver.compilationPassed());
             m.put("testsPassed", ver.testsPassed());
             m.put("testTotal", ver.testTotal());
             m.put("testFailed", ver.testFailed());
             m.put("details", ver.details());
-            return ResponseEntity.ok(m);
+            return ResponseEntity.status(missingOrInvalidRoot ? HttpStatus.CONFLICT : HttpStatus.OK).body(m);
         } catch (Exception e) {
-            return ResponseEntity.status(HttpStatus.INTERNAL_SERVER_ERROR).build();
+            return ResponseEntity.status(HttpStatus.INTERNAL_SERVER_ERROR)
+                    .body(Map.of("error", e.getMessage() != null ? e.getMessage() : e.getClass().getSimpleName()));
         }
     }
 }

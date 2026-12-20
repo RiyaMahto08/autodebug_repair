@@ -144,30 +144,56 @@ class JdbcDatabaseTest {
         String sessionId = sessionDAO.saveBugReport(report);
         assertNotNull(sessionId);
 
-        // Verify loaded report
+        // Verify loaded report preserves exact BugIssue IDs and matches RepairChange.issueId()
         Optional<BugReport> loadedOpt = sessionDAO.loadBugReport(sessionId);
         assertTrue(loadedOpt.isPresent());
         BugReport loaded = loadedOpt.get();
         assertEquals("SampleApp", loaded.getProjectName());
         assertEquals(12, loaded.getFilesScanned());
         assertEquals(2, loaded.getTotalIssues());
+        assertEquals(1, loaded.getAppliedChanges().size());
 
-        // Verify repair record
-        List<RepairDAO.RepairRecord> repairs = repairDAO.findBySessionId(sessionId);
-        assertEquals(1, repairs.size());
-        assertEquals("src/Service.java", repairs.get(0).filePath());
+        List<String> loadedIssueIds = loaded.getIssues().stream().map(BugIssue::getId).toList();
+        assertTrue(loadedIssueIds.contains(issue1.getId()), "Original UUID of issue1 must be preserved");
+        assertTrue(loadedIssueIds.contains(issue2.getId()), "Original UUID of issue2 must be preserved");
+        assertEquals(loaded.getAppliedChanges().get(0).issueId(),
+                loaded.getIssues().stream()
+                        .filter(i -> i.getId().equals(issue1.getId()))
+                        .findFirst().orElseThrow().getId(),
+                "RepairChange.issueId() must match reloaded BugIssue.getId()");
 
-        // Verify verification record
+        // Verify repair state persistence updates repaired_root, repair_records, and issue flags
+        Path repairedRoot = Path.of("/tmp/repaired-sample");
+        loaded.setRepairedRoot(repairedRoot);
+        loaded.getIssues().stream().filter(i -> i.getId().equals(issue1.getId())).forEach(i -> i.setRepaired(true));
+        sessionDAO.saveRepairState(sessionId, loaded);
+
+        BugReport afterRepair = sessionDAO.loadBugReport(sessionId).orElseThrow();
+        assertEquals(repairedRoot, afterRepair.getRepairedRoot());
+        assertEquals(1, afterRepair.countRepaired());
+        assertEquals(0, afterRepair.countVerified());
+        assertTrue(afterRepair.getIssues().stream()
+                .filter(i -> i.getId().equals(issue1.getId()))
+                .findFirst().orElseThrow().isRepaired());
+
+        // Verify verification state persistence updates verified flag and verification_records
         VerificationEngine.VerificationResult verResult = new VerificationEngine.VerificationResult(
                 true, true, 5, 0, "All tests passed"
         );
-        verificationDAO.saveVerification(sessionId, verResult);
+        afterRepair.getIssues().stream().filter(BugIssue::isRepaired).forEach(i -> i.setVerified(true));
+        sessionDAO.saveVerificationState(sessionId, afterRepair, verResult, verificationDAO);
+
+        BugReport afterVerify = sessionDAO.loadBugReport(sessionId).orElseThrow();
+        assertEquals(1, afterVerify.countVerified());
 
         Optional<VerificationDAO.StoredVerification> storedVer = verificationDAO.findBySessionId(sessionId);
         assertTrue(storedVer.isPresent());
         assertTrue(storedVer.get().compilationPassed());
         assertTrue(storedVer.get().testsPassed());
         assertEquals(5, storedVer.get().testTotal());
+
+        // Verify invalid session ID fails explicitly on saveRepairState
+        assertThrows(SQLException.class, () -> sessionDAO.saveRepairState("missing-session-id", afterVerify));
     }
 }
 

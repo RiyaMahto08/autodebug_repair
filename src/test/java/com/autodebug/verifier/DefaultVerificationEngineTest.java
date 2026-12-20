@@ -25,21 +25,58 @@ class DefaultVerificationEngineTest {
     }
 
     @Test
+    @DisplayName("Returns explicit failure when repairedRoot is missing instead of falling back to projectRoot")
+    void failsWhenRepairedRootIsMissing(@TempDir Path tmpDir) throws IOException {
+        Path origDir = tmpDir.resolve("original");
+        Files.createDirectories(origDir);
+        Files.writeString(origDir.resolve("Valid.java"), "public class Valid { public int foo() { return 42; } }");
+
+        BugReport report = new BugReport("test", origDir);
+        VerificationEngine.VerificationResult res = verifier.verify(report);
+
+        assertFalse(res.compilationPassed(), "Must not silently fall back to original projectRoot");
+        assertFalse(res.testsPassed());
+        assertFalse(res.isFullyVerified());
+        assertTrue(res.details().contains("repairedRoot"), "Failure message should explain missing repairedRoot");
+    }
+
+    @Test
+    @DisplayName("Returns explicit failure when repairedRoot points to the original project directory")
+    void failsWhenRepairedRootEqualsProjectRoot(@TempDir Path tmpDir) throws IOException {
+        Path origDir = tmpDir.resolve("original");
+        Files.createDirectories(origDir);
+        Files.writeString(origDir.resolve("Valid.java"), "public class Valid { public int foo() { return 42; } }");
+
+        BugReport report = new BugReport("test", origDir);
+        report.setRepairedRoot(origDir);
+        VerificationEngine.VerificationResult res = verifier.verify(report);
+
+        assertFalse(res.compilationPassed(), "Must refuse to verify the original project directory");
+        assertFalse(res.isFullyVerified());
+        assertTrue(res.details().contains("original project directory"));
+    }
+
+    @Test
     @DisplayName("Returns failure when directory does not exist")
     void handlesNonExistentDirectory(@TempDir Path tmpDir) {
-        BugReport report = new BugReport("test", tmpDir.resolve("missing"));
+        BugReport report = new BugReport("test", tmpDir.resolve("original"));
+        report.setRepairedRoot(tmpDir.resolve("missing"));
         VerificationEngine.VerificationResult res = verifier.verify(report);
         assertFalse(res.compilationPassed());
         assertFalse(res.isFullyVerified());
     }
 
     @Test
-    @DisplayName("Verifies valid Java source files using javac")
+    @DisplayName("Verifies valid Java source files using javac on isolated repairedRoot")
     void verifiesValidJavaFiles(@TempDir Path tmpDir) throws IOException {
-        Path javaFile = tmpDir.resolve("Valid.java");
-        Files.writeString(javaFile, "public class Valid { public int foo() { return 42; } }");
+        Path origDir = tmpDir.resolve("original");
+        Path repDir = tmpDir.resolve("repaired");
+        Files.createDirectories(origDir);
+        Files.createDirectories(repDir);
+        Files.writeString(repDir.resolve("Valid.java"), "public class Valid { public int foo() { return 42; } }");
 
-        BugReport report = new BugReport("test", tmpDir);
+        BugReport report = new BugReport("test", origDir);
+        report.setRepairedRoot(repDir);
         VerificationEngine.VerificationResult res = verifier.verify(report);
 
         assertTrue(res.compilationPassed(), "Valid Java code should pass compilation");
@@ -47,12 +84,16 @@ class DefaultVerificationEngineTest {
     }
 
     @Test
-    @DisplayName("Detects syntax/compilation error in Java source files")
+    @DisplayName("Detects syntax/compilation error in Java source files on isolated repairedRoot")
     void detectsCompilationFailure(@TempDir Path tmpDir) throws IOException {
-        Path javaFile = tmpDir.resolve("Broken.java");
-        Files.writeString(javaFile, "public class Broken { syntax error here !@# }");
+        Path origDir = tmpDir.resolve("original");
+        Path repDir = tmpDir.resolve("repaired");
+        Files.createDirectories(origDir);
+        Files.createDirectories(repDir);
+        Files.writeString(repDir.resolve("Broken.java"), "public class Broken { syntax error here !@# }");
 
-        BugReport report = new BugReport("test", tmpDir);
+        BugReport report = new BugReport("test", origDir);
+        report.setRepairedRoot(repDir);
         VerificationEngine.VerificationResult res = verifier.verify(report);
 
         assertFalse(res.compilationPassed(), "Invalid code should fail compilation");

@@ -1,7 +1,7 @@
 package com.autodebug.detector;
 
 import com.autodebug.model.BugIssue;
-import com.github.javaparser.JavaParser;
+import com.autodebug.util.JavaParserFactory;
 import com.github.javaparser.ParseResult;
 import com.github.javaparser.Problem;
 import com.github.javaparser.TokenRange;
@@ -26,7 +26,7 @@ public class ParseErrorDetector extends AbstractBugDetector {
         List<BugIssue> issues = new ArrayList<>();
         if (cu == null) return issues;
 
-        ParseResult<CompilationUnit> parseResult = new JavaParser().parse(cu.toString());
+        ParseResult<CompilationUnit> parseResult = JavaParserFactory.createParser().parse(cu.toString());
         for (Problem problem : parseResult.getProblems()) {
             int line = problem.getLocation()
                     .flatMap(TokenRange::toRange)

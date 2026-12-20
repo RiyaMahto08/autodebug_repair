@@ -60,7 +60,7 @@ public class BugIssueDAO {
         List<BugIssue> list = new ArrayList<>();
         String sql = """
             SELECT id, severity, category, source_type, file_path, line_number,
-                   description, suggested_fix, repaired, verified
+                   description, suggested_fix, detected_at, repaired, verified
             FROM bug_issues
             WHERE session_id = ?
             ORDER BY line_number ASC
@@ -70,26 +70,41 @@ public class BugIssueDAO {
             ps.setString(1, sessionId);
             try (ResultSet rs = ps.executeQuery()) {
                 while (rs.next()) {
+                    Timestamp ts = rs.getTimestamp("detected_at");
                     BugIssue issue = new BugIssue(
+                            rs.getString("id"),
                             BugIssue.Severity.valueOf(rs.getString("severity")),
                             BugIssue.Category.valueOf(rs.getString("category")),
                             BugIssue.SourceType.valueOf(rs.getString("source_type")),
                             rs.getString("file_path"),
                             rs.getInt("line_number"),
                             rs.getString("description"),
-                            rs.getString("suggested_fix")
+                            rs.getString("suggested_fix"),
+                            ts != null ? ts.toInstant() : null
                     );
-                    if (rs.getBoolean("repaired")) {
-                        issue.setRepaired(true);
-                    }
-                    if (rs.getBoolean("verified")) {
-                        issue.setVerified(true);
-                    }
+                    issue.setRepaired(rs.getBoolean("repaired"));
+                    issue.setVerified(rs.getBoolean("verified"));
                     list.add(issue);
                 }
             }
         }
         return list;
+    }
+
+    public void updateStatusesInTransaction(Connection conn, List<BugIssue> issues) throws SQLException {
+        if (issues == null || issues.isEmpty()) {
+            return;
+        }
+        String sql = "UPDATE bug_issues SET repaired = ?, verified = ? WHERE id = ?";
+        try (PreparedStatement ps = conn.prepareStatement(sql)) {
+            for (BugIssue issue : issues) {
+                ps.setBoolean(1, issue.isRepaired());
+                ps.setBoolean(2, issue.isVerified());
+                ps.setString(3, issue.getId());
+                ps.addBatch();
+            }
+            ps.executeBatch();
+        }
     }
 
     public void updateStatus(String issueId, boolean repaired, boolean verified) throws SQLException {

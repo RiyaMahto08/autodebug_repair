@@ -10,8 +10,10 @@ import com.autodebug.detector.ResourceLeakDetector;
 import com.autodebug.detector.StringComparisonDetector;
 import com.autodebug.model.BugIssue;
 import com.autodebug.model.BugReport;
-import com.github.javaparser.ParseProblemException;
-import com.github.javaparser.StaticJavaParser;
+import com.autodebug.util.JavaParserFactory;
+import com.github.javaparser.ParseResult;
+import com.github.javaparser.Problem;
+import com.github.javaparser.TokenRange;
 import com.github.javaparser.ast.CompilationUnit;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
@@ -58,7 +60,8 @@ public class BasicProjectScanner implements ProjectScanner {
 
     @Override
     public BugReport scan(Path projectRoot, ScanProgressListener listener) throws ScanException {
-        log.info("Starting real scan of project: {}", projectRoot);
+        log.info("Starting real scan of project: {} (JavaParser language level: {})",
+                projectRoot, JavaParserFactory.LANGUAGE_LEVEL);
 
         if (!Files.isDirectory(projectRoot)) {
             throw new ScanException(
@@ -173,25 +176,27 @@ public class BasicProjectScanner implements ProjectScanner {
 
         CompilationUnit cu;
         try {
-            cu = StaticJavaParser.parse(file);
-        } catch (ParseProblemException e) {
-            // The file is so broken that JavaParser cannot recover at all
-            log.warn("JavaParser could not parse {}: {}", filePath, e.getMessage());
-            for (com.github.javaparser.Problem problem : e.getProblems()) {
-                int line = problem.getLocation()
-                        .flatMap(com.github.javaparser.TokenRange::toRange)
-                        .map(r -> r.begin.line)
-                        .orElse(-1);
-                report.addIssue(new BugIssue(
-                        BugIssue.Severity.CRITICAL,
-                        BugIssue.Category.OTHER,
-                        filePath,
-                        line,
-                        "Fatal parse error (file could not be parsed at all): " + problem.getMessage(),
-                        "Fix the syntax error. The file is syntactically invalid and cannot be compiled."
-                ));
+            ParseResult<CompilationUnit> parseResult = JavaParserFactory.createParser().parse(file);
+            if (!parseResult.isSuccessful() || parseResult.getResult().isEmpty()) {
+                log.warn("JavaParser ({}) could not parse {}: {}",
+                        JavaParserFactory.LANGUAGE_LEVEL, filePath, parseResult.getProblems());
+                for (Problem problem : parseResult.getProblems()) {
+                    int line = problem.getLocation()
+                            .flatMap(TokenRange::toRange)
+                            .map(r -> r.begin.line)
+                            .orElse(-1);
+                    report.addIssue(new BugIssue(
+                            BugIssue.Severity.CRITICAL,
+                            BugIssue.Category.OTHER,
+                            filePath,
+                            line,
+                            "Fatal parse error (file could not be parsed at all): " + problem.getMessage(),
+                            "Fix the syntax error. The file is syntactically invalid and cannot be compiled."
+                    ));
+                }
+                return;
             }
-            return;
+            cu = parseResult.getResult().get();
         } catch (IOException e) {
             log.warn("Could not read file {}: {}", filePath, e.getMessage());
             return;

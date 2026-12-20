@@ -38,13 +38,18 @@ public class VerificationDAO {
     }
 
     public void saveVerification(String sessionId, VerificationResult result) throws SQLException {
+        try (Connection conn = dbManager.getConnection()) {
+            saveVerificationInTransaction(conn, sessionId, result);
+        }
+    }
+
+    public void saveVerificationInTransaction(Connection conn, String sessionId, VerificationResult result) throws SQLException {
         String sql = """
             INSERT INTO verification_records (id, session_id, compilation_passed, tests_passed,
                                               test_total, test_failed, details, verified_at)
             VALUES (?, ?, ?, ?, ?, ?, ?, ?)
         """;
-        try (Connection conn = dbManager.getConnection();
-             PreparedStatement ps = conn.prepareStatement(sql)) {
+        try (PreparedStatement ps = conn.prepareStatement(sql)) {
             ps.setString(1, UUID.randomUUID().toString());
             ps.setString(2, sessionId);
             ps.setBoolean(3, result.compilationPassed());

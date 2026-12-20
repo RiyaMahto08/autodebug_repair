@@ -2,6 +2,7 @@ package com.autodebug.database;
 
 import com.autodebug.model.BugIssue;
 import com.autodebug.model.BugReport;
+import com.autodebug.verifier.VerificationEngine.VerificationResult;
 
 import java.nio.file.Path;
 import java.sql.Connection;
@@ -92,6 +93,43 @@ public class ScanSessionDAO {
     }
 
     /**
+     * Persists updated repair state ({@code repaired_root}, {@code repair_records},
+     * and {@code bug_issues.repaired/verified} flags) for an existing session atomically.
+     */
+    public void saveRepairState(String sessionId, BugReport report) throws SQLException {
+        dbManager.executeInTransaction(conn -> {
+            String updateSql = "UPDATE scan_sessions SET repaired_root = ? WHERE id = ?";
+            try (PreparedStatement ps = conn.prepareStatement(updateSql)) {
+                ps.setString(1, report.getRepairedRoot() != null ? report.getRepairedRoot().toString() : null);
+                ps.setString(2, sessionId);
+                int updated = ps.executeUpdate();
+                if (updated == 0) {
+                    throw new SQLException("Scan session not found for repair state update: " + sessionId);
+                }
+            }
+
+            repairDAO.deleteBySessionIdInTransaction(conn, sessionId);
+            repairDAO.insertRepairChangesInTransaction(conn, sessionId, report.getAppliedChanges());
+            bugIssueDAO.updateStatusesInTransaction(conn, report.getIssues());
+            return null;
+        });
+    }
+
+    /**
+     * Persists a verification result and updated issue {@code verified} flags atomically.
+     */
+    public void saveVerificationState(String sessionId,
+                                      BugReport report,
+                                      VerificationResult result,
+                                      VerificationDAO verificationDAO) throws SQLException {
+        dbManager.executeInTransaction(conn -> {
+            verificationDAO.saveVerificationInTransaction(conn, sessionId, result);
+            bugIssueDAO.updateStatusesInTransaction(conn, report.getIssues());
+            return null;
+        });
+    }
+
+    /**
      * Retrieves all past scan sessions ordered from newest to oldest.
      */
     public List<SessionSummary> getRecentSessions(int limit) throws SQLException {
@@ -149,7 +187,7 @@ public class ScanSessionDAO {
                 report.setFilesScanned(rs.getInt("files_scanned"));
                 report.setScanDurationMs(rs.getLong("scan_duration_ms"));
                 String repRoot = rs.getString("repaired_root");
-                if (repRoot != null) {
+                if (repRoot != null && !repRoot.isBlank()) {
                     report.setRepairedRoot(Path.of(repRoot));
                 }
 

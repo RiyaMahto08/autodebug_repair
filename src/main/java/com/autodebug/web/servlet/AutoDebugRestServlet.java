@@ -235,9 +235,13 @@ public class AutoDebugRestServlet extends HttpServlet {
         data.put("sessionId", scanId);
         data.put("projectName", report.getProjectName());
         data.put("projectRoot", report.getProjectRoot().toString());
+        data.put("repairedRoot", report.getRepairedRoot() != null ? report.getRepairedRoot().toString() : null);
         data.put("filesScanned", report.getFilesScanned());
         data.put("totalIssues", report.getTotalIssues());
+        data.put("repairedCount", report.countRepaired());
+        data.put("verifiedCount", report.countVerified());
         data.put("scanDurationMs", report.getScanDurationMs());
+        data.put("appliedChanges", report.getAppliedChanges());
         data.put("issues", report.getIssues());
 
         resp.setStatus(HttpServletResponse.SC_OK);
@@ -268,13 +272,16 @@ public class AutoDebugRestServlet extends HttpServlet {
 
         BugReport report = reportOpt.get();
         RepairEngine.RepairResult res = repairEngine.repair(report, null);
+        sessionDAO.saveRepairState(sessionId, report);
 
         Map<String, Object> result = new LinkedHashMap<>();
-        result.put("status", "SUCCESS");
+        result.put("status", report.getRepairedRoot() != null ? "SUCCESS" : "FAILED");
         result.put("sessionId", sessionId);
         result.put("attempted", res.attempted());
         result.put("succeeded", res.succeeded());
         result.put("failed", res.failed());
+        result.put("repairedRoot", report.getRepairedRoot() != null ? report.getRepairedRoot().toString() : null);
+        result.put("appliedChangesCount", report.getAppliedChanges().size());
 
         resp.setStatus(HttpServletResponse.SC_OK);
         resp.getWriter().write(mapper.writeValueAsString(result));
@@ -288,20 +295,27 @@ public class AutoDebugRestServlet extends HttpServlet {
         }
 
         BugReport report = reportOpt.get();
+        boolean missingOrInvalidRoot = report.getRepairedRoot() == null
+                || !Files.isDirectory(report.getRepairedRoot())
+                || report.getRepairedRoot().toAbsolutePath().normalize()
+                        .equals(report.getProjectRoot().toAbsolutePath().normalize());
+
         VerificationEngine.VerificationResult ver = verifier.verify(report);
-        verificationDAO.saveVerification(sessionId, ver);
+        sessionDAO.saveVerificationState(sessionId, report, ver, verificationDAO);
 
         Map<String, Object> result = new LinkedHashMap<>();
-        result.put("status", "SUCCESS");
+        result.put("status", ver.isFullyVerified() ? "SUCCESS" : "FAILED");
         result.put("sessionId", sessionId);
+        result.put("repairedRoot", report.getRepairedRoot() != null ? report.getRepairedRoot().toString() : null);
         result.put("verified", ver.isFullyVerified());
+        result.put("verifiedCount", report.countVerified());
         result.put("compilationPassed", ver.compilationPassed());
         result.put("testsPassed", ver.testsPassed());
         result.put("testTotal", ver.testTotal());
         result.put("testFailed", ver.testFailed());
         result.put("details", ver.details());
 
-        resp.setStatus(HttpServletResponse.SC_OK);
+        resp.setStatus(missingOrInvalidRoot ? HttpServletResponse.SC_CONFLICT : HttpServletResponse.SC_OK);
         resp.getWriter().write(mapper.writeValueAsString(result));
     }
 

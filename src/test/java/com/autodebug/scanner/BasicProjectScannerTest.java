@@ -207,6 +207,37 @@ class BasicProjectScannerTest {
     }
 
     @Test
+    @DisplayName("Parses Java 17 syntax (records, text blocks, pattern instanceof, switch expressions) without parse errors")
+    void parsesJava17SyntaxWithoutFalseParseErrors(@TempDir Path tmpDir) throws Exception {
+        writeJava(tmpDir, "Modern.java", """
+                public class Modern {
+                    public record Sample(String value) {}
+
+                    public String describe(Object obj, String key) {
+                        String header = switch (key) {
+                            case "X", "Y" -> \"\"\"
+                                    Header
+                                    \"\"\";
+                            default -> "Default";
+                        };
+                        if (obj instanceof String s) {
+                            return header + s;
+                        }
+                        return header;
+                    }
+                }
+                """);
+
+        BugReport report = scanner.scan(tmpDir, null);
+        assertEquals(1, report.getFilesScanned());
+        long parseErrors = report.getIssues().stream()
+                .filter(i -> i.getCategory() == BugIssue.Category.OTHER
+                        && i.getSeverity() == BugIssue.Severity.CRITICAL)
+                .count();
+        assertEquals(0, parseErrors, "Java 17 features must not trigger false parse errors");
+    }
+
+    @Test
     @DisplayName("Scan duration is positive")
     void scanDurationIsPositive(@TempDir Path tmpDir) throws Exception {
         BugReport report = scanner.scan(tmpDir, null);
