@@ -279,6 +279,117 @@ class DefaultRepairEngineTest {
         }
     }
 
+    @Test
+    @DisplayName("Repairs safe local resource leak with try-with-resources when throws IOException is declared")
+    void repairsSafeResourceLeak(@TempDir Path projectDir) throws Exception {
+        String originalContent = """
+                package demo;
+                import java.io.FileInputStream;
+                import java.io.IOException;
+                public class ReaderDemo {
+                    public int readFirst(String path) throws IOException {
+                        FileInputStream fis = new FileInputStream(path);
+                        return fis.read();
+                    }
+                }
+                """;
+        Path javaFile = projectDir.resolve("demo/ReaderDemo.java");
+        Files.createDirectories(javaFile.getParent());
+        Files.writeString(javaFile, originalContent);
+
+        BugReport report = scanner.scan(projectDir, null);
+        assertTrue(report.getIssues().stream().anyMatch(i -> i.getCategory() == BugIssue.Category.RESOURCE_LEAK));
+
+        RepairEngine.RepairResult result = repairEngine.repair(report, null);
+        Path isolatedRoot = report.getRepairedRoot();
+        try {
+            assertEquals(1, result.applied());
+            assertEquals(0, result.repairFailed());
+            assertEquals(originalContent, Files.readString(javaFile), "Original file must remain untouched");
+            String repaired = Files.readString(isolatedRoot.resolve("demo/ReaderDemo.java"));
+            assertTrue(repaired.contains("try (FileInputStream fis = new FileInputStream(path))"),
+                    "Expected try-with-resources wrapping. Got:\n" + repaired);
+            assertEquals("ResourceLeakRepairStrategy", report.getAppliedChanges().get(0).strategy());
+        } finally {
+            deleteTempDir(isolatedRoot);
+        }
+    }
+
+    @Test
+    @DisplayName("Skips unsafe resource leak when resource is returned from method")
+    void skipsReturningResourceLeak(@TempDir Path projectDir) throws Exception {
+        String originalContent = """
+                package demo;
+                import java.io.FileInputStream;
+                import java.io.IOException;
+                public class EscapeDemo {
+                    public FileInputStream open(String path) throws IOException {
+                        FileInputStream fis = new FileInputStream(path);
+                        return fis;
+                    }
+                }
+                """;
+        Path javaFile = projectDir.resolve("demo/EscapeDemo.java");
+        Files.createDirectories(javaFile.getParent());
+        Files.writeString(javaFile, originalContent);
+
+        BugReport report = scanner.scan(projectDir, null);
+        RepairEngine.RepairResult result = repairEngine.repair(report, null);
+        Path isolatedRoot = report.getRepairedRoot();
+        try {
+            assertEquals(0, result.applied(), "Returning resource must NOT be closed via try-with-resources");
+            assertEquals(1, result.skipped());
+            assertEquals(originalContent, Files.readString(isolatedRoot.resolve("demo/EscapeDemo.java")));
+        } finally {
+            deleteTempDir(isolatedRoot);
+        }
+    }
+
+    @Test
+    @DisplayName("Suppresses duplicate repairs and clears prior RepairChanges on re-repair")
+    void suppressesDuplicateAndRerepairChanges(@TempDir Path projectDir) throws Exception {
+        String originalContent = """
+                package demo;
+                public class DupDemo {
+                    public boolean isOk(String s) {
+                        return s == "OK";
+                    }
+                }
+                """;
+        Path javaFile = projectDir.resolve("demo/DupDemo.java");
+        Files.createDirectories(javaFile.getParent());
+        Files.writeString(javaFile, originalContent);
+
+        BugReport report = scanner.scan(projectDir, null);
+        assertEquals(1, report.getTotalIssues());
+        BugIssue first = report.getIssues().get(0);
+        // Inject a duplicate issue pointing at the exact same location
+        report.addIssue(new BugIssue(first.getSeverity(), first.getCategory(),
+                first.getFilePath(), first.getLineNumber(), first.getDescription(), first.getSuggestedFix()));
+
+        RepairEngine.RepairResult run1 = repairEngine.repair(report, null);
+        Path root1 = report.getRepairedRoot();
+        try {
+            assertEquals(2, run1.attempted());
+            assertEquals(1, run1.applied(), "Duplicate issue at same line must not double-apply");
+            assertEquals(1, run1.skipped());
+            assertEquals(1, report.getAppliedChanges().size());
+        } finally {
+            deleteTempDir(root1);
+        }
+
+        // Re-running repair must not accumulate duplicate RepairChanges
+        RepairEngine.RepairResult run2 = repairEngine.repair(report, null);
+        Path root2 = report.getRepairedRoot();
+        try {
+            assertEquals(1, run2.applied());
+            assertEquals(1, report.getAppliedChanges().size(), "Re-repair must replace prior appliedChanges");
+            assertEquals("StringComparisonRepairStrategy", report.getAppliedChanges().get(0).strategy());
+        } finally {
+            deleteTempDir(root2);
+        }
+    }
+
     private static void deleteTempDir(Path dir) {
         if (dir == null || !Files.exists(dir)) return;
         try (var stream = Files.walk(dir)) {

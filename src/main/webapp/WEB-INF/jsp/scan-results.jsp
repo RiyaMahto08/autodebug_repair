@@ -74,6 +74,9 @@
         .badge-MEDIUM { background-color: var(--col-medium); color: #000; }
         .badge-LOW { background-color: var(--col-low); color: #000; }
         .badge-INFO { background-color: var(--col-info); color: #fff; }
+        .badge-VERIFIED { background-color: #065f46; color: #6ee7b7; }
+        .badge-FAILED { background-color: #7f1d1d; color: #fca5a5; }
+        .badge-UNVERIFIABLE { background-color: #78350f; color: #fcd34d; }
         button, .btn {
             background-color: var(--accent-purple);
             color: #0d1117;
@@ -115,6 +118,9 @@
             <div>
                 <h2 style="margin: 0; color: var(--accent-blue)">Project: ${report.projectName}</h2>
                 <small style="color: var(--text-secondary)">Location: ${report.projectRoot}</small>
+                <c:if test="${not empty report.repairedRoot}">
+                    <br/><small style="color: var(--col-low)">Isolated Repaired Copy: ${report.repairedRoot}</small>
+                </c:if>
             </div>
             <form action="${pageContext.request.contextPath}/repair" method="POST">
                 <input type="hidden" name="sessionId" value="${sessionId}" />
@@ -132,8 +138,24 @@
                 <div class="stat-lbl">Files Scanned</div>
             </div>
             <div class="stat-box">
-                <div class="stat-val" style="color: var(--btn-green)">${report.countRepaired()}</div>
-                <div class="stat-lbl">Repairs Applied</div>
+                <div class="stat-val" style="color: var(--text-secondary)">${attemptedCount}</div>
+                <div class="stat-lbl">Attempted</div>
+            </div>
+            <div class="stat-box">
+                <div class="stat-val" style="color: var(--btn-green)">${appliedCount}</div>
+                <div class="stat-lbl">Applied</div>
+            </div>
+            <div class="stat-box">
+                <div class="stat-val" style="color: var(--col-low)">${verifiedCount}</div>
+                <div class="stat-lbl">Verified</div>
+            </div>
+            <div class="stat-box">
+                <div class="stat-val" style="color: var(--col-critical)">${failedCount}</div>
+                <div class="stat-lbl">Failed</div>
+            </div>
+            <div class="stat-box">
+                <div class="stat-val" style="color: var(--col-medium)">${unverifiableCount}</div>
+                <div class="stat-lbl">Unverifiable</div>
             </div>
             <div class="stat-box">
                 <div class="stat-val" style="color: #38bdf8">
@@ -191,7 +213,10 @@
                     <tr>
                         <td><span class="badge badge-${issue.severity}">${issue.severity}</span></td>
                         <td>${issue.category}</td>
-                        <td><strong>${issue.description}</strong></td>
+                        <td>
+                            <strong>${issue.description}</strong>
+                            <br/><small style="color: var(--text-secondary); font-family: monospace;">ID: ${issue.id}</small>
+                        </td>
                         <td style="font-family: monospace; font-size: 12px;">${issue.filePath}:${issue.lineNumber}</td>
                         <td style="color: var(--text-secondary); font-size: 12px;">${issue.suggestedFix}</td>
                         <td>
@@ -201,17 +226,49 @@
                             </c:choose>
                         </td>
                         <td>
-                            <c:choose>
-                                <c:when test="${issue.verified}">✅ Passed</c:when>
-                                <c:when test="${issue.repaired}">❌ Failed</c:when>
-                                <c:otherwise>—</c:otherwise>
-                            </c:choose>
+                            <span class="badge badge-${issue.verificationStatus}">${issue.verificationStatus}</span>
+                            <c:if test="${not empty issue.verificationReason}">
+                                <br/><small style="color: var(--text-secondary);">${issue.verificationReason}</small>
+                            </c:if>
                         </td>
                     </tr>
                 </c:forEach>
             </tbody>
         </table>
     </div>
+
+    <c:if test="${not empty issueVerifications}">
+        <div class="card">
+            <h3 style="margin: 0 0 10px 0; color: var(--accent-blue)">Individual Verification Evidence</h3>
+            <c:if test="${not empty verification}">
+                <p style="color: var(--text-secondary); font-size: 12px; margin-top: 0;">${verification.details()}</p>
+            </c:if>
+            <table>
+                <thead>
+                    <tr>
+                        <th>Issue ID</th>
+                        <th>File &amp; Line</th>
+                        <th>Strategy</th>
+                        <th>Repair</th>
+                        <th>Status</th>
+                        <th>Reason</th>
+                    </tr>
+                </thead>
+                <tbody>
+                    <c:forEach var="vr" items="${issueVerifications}">
+                        <tr>
+                            <td style="font-family: monospace; font-size: 11px;">${vr.issueId()}</td>
+                            <td style="font-family: monospace; font-size: 12px;">${vr.filePath()}:${vr.lineNumber()}</td>
+                            <td>${vr.repairStrategy()}</td>
+                            <td>${vr.repairStatus()}</td>
+                            <td><span class="badge badge-${vr.status()}">${vr.status()}</span></td>
+                            <td style="font-size: 12px; color: var(--text-secondary);">${vr.reason()}</td>
+                        </tr>
+                    </c:forEach>
+                </tbody>
+            </table>
+        </div>
+    </c:if>
 </div>
 
 </body>

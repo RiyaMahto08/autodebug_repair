@@ -26,8 +26,16 @@ public class RepairDAO {
             String description,
             String originalSnippet,
             String repairedSnippet,
+            String strategy,
             Instant appliedAt
-    ) {}
+    ) {
+        public RepairRecord(String id, String sessionId, String issueId, String filePath,
+                            int lineNumber, String description, String originalSnippet,
+                            String repairedSnippet, Instant appliedAt) {
+            this(id, sessionId, issueId, filePath, lineNumber, description,
+                    originalSnippet, repairedSnippet, "UNKNOWN", appliedAt);
+        }
+    }
 
     private final DatabaseManager dbManager;
 
@@ -53,8 +61,8 @@ public class RepairDAO {
         }
         String sql = """
             INSERT INTO repair_records (id, session_id, issue_id, file_path, line_number,
-                                        description, original_snippet, repaired_snippet, applied_at)
-            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+                                        description, original_snippet, repaired_snippet, strategy, applied_at)
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
         """;
         try (PreparedStatement ps = conn.prepareStatement(sql)) {
             for (RepairChange change : changes) {
@@ -66,7 +74,8 @@ public class RepairDAO {
                 ps.setString(6, change.description());
                 ps.setString(7, change.originalSnippet());
                 ps.setString(8, change.repairedSnippet());
-                ps.setTimestamp(9, Timestamp.from(Instant.now()));
+                ps.setString(9, change.strategy() != null && !change.strategy().isBlank() ? change.strategy() : "UNKNOWN");
+                ps.setTimestamp(10, Timestamp.from(Instant.now()));
                 ps.addBatch();
             }
             ps.executeBatch();
@@ -77,7 +86,7 @@ public class RepairDAO {
         List<RepairRecord> list = new ArrayList<>();
         String sql = """
             SELECT id, session_id, issue_id, file_path, line_number,
-                   description, original_snippet, repaired_snippet, applied_at
+                   description, original_snippet, repaired_snippet, strategy, applied_at
             FROM repair_records
             WHERE session_id = ?
             ORDER BY applied_at ASC
@@ -87,6 +96,7 @@ public class RepairDAO {
             ps.setString(1, sessionId);
             try (ResultSet rs = ps.executeQuery()) {
                 while (rs.next()) {
+                    String strategy = rs.getString("strategy");
                     list.add(new RepairRecord(
                             rs.getString("id"),
                             rs.getString("session_id"),
@@ -96,6 +106,7 @@ public class RepairDAO {
                             rs.getString("description"),
                             rs.getString("original_snippet"),
                             rs.getString("repaired_snippet"),
+                            strategy != null && !strategy.isBlank() ? strategy : "UNKNOWN",
                             rs.getTimestamp("applied_at").toInstant()
                     ));
                 }
@@ -104,4 +115,3 @@ public class RepairDAO {
         return list;
     }
 }
-

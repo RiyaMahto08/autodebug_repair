@@ -1,5 +1,6 @@
 package com.autodebug.scanner;
 
+import com.autodebug.collection.IssueSignatureSet;
 import com.autodebug.detector.BugDetector;
 import com.autodebug.detector.CompilationErrorDetector;
 import com.autodebug.detector.EmptyCatchDetector;
@@ -82,6 +83,7 @@ public class BasicProjectScanner implements ProjectScanner {
         log.info("Found {} Java source file(s) in {}", total, projectRoot);
 
         // ── 2. AST-based analysis ─────────────────────────────────────────────
+        IssueSignatureSet seenIssues = new IssueSignatureSet();
         for (int i = 0; i < total; i++) {
             Path file = javaFiles.get(i);
 
@@ -94,7 +96,7 @@ public class BasicProjectScanner implements ProjectScanner {
                 listener.onProgress(file.getFileName().toString(), i + 1, total);
             }
 
-            analyseFile(file, report);
+            analyseFile(file, report, seenIssues);
         }
 
         // ── 3. Maven compilation errors (if applicable) ───────────────────────
@@ -107,7 +109,11 @@ public class BasicProjectScanner implements ProjectScanner {
             try {
                 List<BugIssue> compilationIssues =
                         compilationDetector.detectCompilationErrors(projectRoot);
-                compilationIssues.forEach(report::addIssue);
+                for (BugIssue issue : compilationIssues) {
+                    if (seenIssues.add(issue)) {
+                        report.addIssue(issue);
+                    }
+                }
                 log.info("Compilation check found {} issue(s).", compilationIssues.size());
             } catch (Exception e) {
                 log.warn("Compilation check failed unexpectedly: {}", e.getMessage(), e);
@@ -171,7 +177,7 @@ public class BasicProjectScanner implements ProjectScanner {
      * Any parse failure is recorded as a CRITICAL issue rather than aborting
      * the entire scan.
      */
-    private void analyseFile(Path file, BugReport report) {
+    private void analyseFile(Path file, BugReport report, IssueSignatureSet seenIssues) {
         String filePath = file.toAbsolutePath().toString();
 
         CompilationUnit cu;
@@ -185,14 +191,17 @@ public class BasicProjectScanner implements ProjectScanner {
                             .flatMap(TokenRange::toRange)
                             .map(r -> r.begin.line)
                             .orElse(-1);
-                    report.addIssue(new BugIssue(
+                    BugIssue parseIssue = new BugIssue(
                             BugIssue.Severity.CRITICAL,
                             BugIssue.Category.OTHER,
                             filePath,
                             line,
                             "Fatal parse error (file could not be parsed at all): " + problem.getMessage(),
                             "Fix the syntax error. The file is syntactically invalid and cannot be compiled."
-                    ));
+                    );
+                    if (seenIssues.add(parseIssue)) {
+                        report.addIssue(parseIssue);
+                    }
                 }
                 return;
             }
@@ -206,10 +215,14 @@ public class BasicProjectScanner implements ProjectScanner {
         for (BugDetector detector : astDetectors) {
             try {
                 List<BugIssue> issues = detector.detect(cu, filePath);
-                issues.forEach(report::addIssue);
+                for (BugIssue issue : issues) {
+                    if (seenIssues.add(issue)) {
+                        report.addIssue(issue);
+                    }
+                }
                 if (!issues.isEmpty()) {
-                    log.debug("{}: {} found {} issue(s) in {}",
-                            detector.getName(), detector.getName(), issues.size(),
+                    log.debug("{} found {} issue(s) in {}",
+                            detector.getName(), issues.size(),
                             file.getFileName());
                 }
             } catch (Exception e) {

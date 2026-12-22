@@ -2,6 +2,7 @@ package com.autodebug.detector;
 
 import com.autodebug.model.BugIssue;
 import com.autodebug.model.BugIssue.SourceType;
+import com.autodebug.util.MavenLocator;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
@@ -86,8 +87,8 @@ public class CompilationErrorDetector {
 
         log.info("CompilationErrorDetector: running 'mvn compile' in {}", projectRoot);
 
-        // Locate mvn executable
-        String mvnCmd = findMvnCommand();
+        // Locate mvn executable via shared MavenLocator
+        String mvnCmd = MavenLocator.findMvnCommand();
         if (mvnCmd == null) {
             log.warn("CompilationErrorDetector: 'mvn' not found on PATH — skipping.");
             return issues;
@@ -211,30 +212,6 @@ public class CompilationErrorDetector {
                 "Compilation error: " + message,
                 "Fix the compilation error. This is an actual compiler error, not a heuristic."
         );
-    }
-
-    /** Finds the {@code mvn} executable on the system PATH or common locations. */
-    private String findMvnCommand() {
-        // On Windows, prefer mvn.cmd
-        String[] candidates = System.getProperty("os.name", "").toLowerCase().contains("win")
-                ? new String[]{"mvn.cmd", "mvn"}
-                : new String[]{"mvn"};
-
-        for (String cmd : candidates) {
-            try {
-                Process p = new ProcessBuilder(cmd, "--version")
-                        .redirectErrorStream(true)
-                        .start();
-                p.waitFor(5, TimeUnit.SECONDS);
-                if (p.exitValue() == 0) {
-                    log.debug("CompilationErrorDetector: using Maven command '{}'", cmd);
-                    return cmd;
-                }
-            } catch (Exception ignored) {
-                // try next candidate
-            }
-        }
-        return null;
     }
 
     private static String truncate(String s, int max) {

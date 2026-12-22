@@ -1,10 +1,12 @@
 package com.autodebug.net;
 
 import com.autodebug.database.BugIssueDAO;
+import com.autodebug.database.DatabaseManager;
 import com.autodebug.database.ScanSessionDAO;
 import com.autodebug.database.VerificationDAO;
 import com.autodebug.model.BugIssue;
 import com.autodebug.model.BugReport;
+import com.autodebug.model.RepairVerificationResult;
 import com.autodebug.repair.DefaultRepairEngine;
 import com.autodebug.repair.RepairEngine;
 import com.autodebug.report.BugReportExporter;
@@ -162,16 +164,21 @@ public class AutoDebugServer implements Runnable {
 
             switch (command) {
                 case "PING" -> out.println("PONG");
-                case "STATUS" -> out.println("200 STATUS Engine=1.0.0 ActiveClients=" + server.getActiveClientCount() + " DB=Connected");
-                case "HELP" -> out.println("200 COMMANDS: PING, STATUS, SCAN <path>, GET_SCAN_HISTORY, GET_ISSUES <sessionId>, REPAIR <sessionId>, VERIFY <sessionId>, EXPORT_REPORT <sessionId> <outputPath>, HELP, QUIT");
+                case "STATUS" -> {
+                    boolean dbConnected = DatabaseManager.getInstance().checkStatus().connected();
+                    out.println("200 STATUS Engine=1.0.0 ActiveClients=" + server.getActiveClientCount()
+                            + " DB=" + (dbConnected ? "Connected" : "Disconnected"));
+                }
+                case "HELP" -> out.println("200 COMMANDS: PING, STATUS, SCAN <path>, GET_SCAN_HISTORY, GET_ISSUES <sessionId>, GET_REPORT <sessionId>, GET_VERIFICATIONS <sessionId>, REPAIR <sessionId>, VERIFY <sessionId>, EXPORT_REPORT <sessionId> <outputPath>, HELP, QUIT");
                 case "SCAN" -> executeScan(argument);
                 case "GET_SCAN_HISTORY", "HISTORY" -> executeGetScanHistory();
                 case "GET_ISSUES", "ISSUES" -> executeGetIssues(argument);
                 case "GET_REPORT" -> executeGetReport(argument);
+                case "GET_VERIFICATIONS", "VERIFICATIONS" -> executeGetVerifications(argument);
                 case "REPAIR" -> executeRepair(argument);
                 case "VERIFY" -> executeVerify(argument);
                 case "EXPORT_REPORT" -> executeExportReport(argument);
-                default -> out.println("400 UNKNOWN_COMMAND " + command);
+                default -> out.println("400 UNKNOWN_COMMAND " + sanitize(command));
             }
         }
 
@@ -224,10 +231,23 @@ public class AutoDebugServer implements Runnable {
             }
             try {
                 List<BugIssue> issues = server.bugIssueDAO.findBySessionId(sessionId);
+                List<RepairVerificationResult> verifications = server.verificationDAO.findIssueVerificationsBySessionId(sessionId);
+                java.util.Map<String, RepairVerificationResult> verByIssue = new java.util.HashMap<>();
+                for (RepairVerificationResult v : verifications) {
+                    verByIssue.put(v.issueId(), v);
+                }
                 StringBuilder sb = new StringBuilder("200 ISSUES Total=").append(issues.size()).append(" [");
                 for (int i = 0; i < issues.size(); i++) {
                     BugIssue bi = issues.get(i);
-                    sb.append(bi.getCategory()).append("@line").append(bi.getLineNumber()).append(": ").append(bi.getDescription());
+                    RepairVerificationResult v = verByIssue.get(bi.getId());
+                    String strategy = v != null && v.repairStrategy() != null ? v.repairStrategy() : "NONE";
+                    String status = v != null ? v.status().name() : bi.getVerificationStatus().name();
+                    sb.append(bi.getId()).append(" ")
+                      .append(bi.getCategory()).append("@line").append(bi.getLineNumber())
+                      .append(" Strategy=").append(strategy)
+                      .append(" Repaired=").append(bi.isRepaired())
+                      .append(" Status=").append(status)
+                      .append(": ").append(sanitize(bi.getDescription()));
                     if (i < issues.size() - 1) {
                         sb.append(" | ");
                     }
@@ -235,7 +255,33 @@ public class AutoDebugServer implements Runnable {
                 sb.append("]");
                 out.println(sb);
             } catch (SQLException e) {
-                out.println("500 DATABASE_ERROR " + e.getMessage());
+                out.println("500 DATABASE_ERROR " + sanitize(e.getMessage()));
+            }
+        }
+
+        private void executeGetVerifications(String sessionId) {
+            if (sessionId.isEmpty()) {
+                out.println("400 MISSING_ARGUMENT Expected sessionId");
+                return;
+            }
+            try {
+                List<RepairVerificationResult> results = server.verificationDAO.findIssueVerificationsBySessionId(sessionId);
+                StringBuilder sb = new StringBuilder("200 VERIFICATIONS Total=").append(results.size()).append(" [");
+                for (int i = 0; i < results.size(); i++) {
+                    RepairVerificationResult r = results.get(i);
+                    sb.append(r.issueId()).append(" ")
+                      .append(sanitize(r.filePath())).append(":").append(r.lineNumber())
+                      .append(" Strategy=").append(r.repairStrategy())
+                      .append(" Status=").append(r.status())
+                      .append(" Reason=").append(sanitize(r.reason()));
+                    if (i < results.size() - 1) {
+                        sb.append(" | ");
+                    }
+                }
+                sb.append("]");
+                out.println(sb);
+            } catch (SQLException e) {
+                out.println("500 DATABASE_ERROR " + sanitize(e.getMessage()));
             }
         }
 
@@ -250,7 +296,13 @@ public class AutoDebugServer implements Runnable {
                     out.println("404 REPORT_NOT_FOUND " + sessionId);
                 } else {
                     BugReport report = reportOpt.get();
-                    out.println("200 REPORT Project=" + report.getProjectName() + " Files=" + report.getFilesScanned() + " Issues=" + report.getTotalIssues());
+                    out.println("200 REPORT Project=" + sanitize(report.getProjectName())
+                            + " Files=" + report.getFilesScanned()
+                            + " Issues=" + report.getTotalIssues()
+                            + " Applied=" + report.countApplied()
+                            + " Verified=" + report.countVerified()
+                            + " Failed=" + report.countVerificationFailed()
+                            + " Unverifiable=" + report.countUnverifiable());
                 }
             } catch (SQLException e) {
                 out.println("500 DATABASE_ERROR " + e.getMessage());
@@ -274,11 +326,14 @@ public class AutoDebugServer implements Runnable {
                 String repRoot = report.getRepairedRoot() != null ? report.getRepairedRoot().toString() : "NONE";
                 out.println("200 REPAIR_COMPLETE SessionId=" + sessionId
                         + " Attempted=" + res.attempted()
+                        + " Applied=" + res.applied()
                         + " Succeeded=" + res.succeeded()
                         + " Failed=" + res.failed()
-                        + " RepairedRoot=" + repRoot);
+                        + " RepairFailed=" + res.repairFailed()
+                        + " Skipped=" + res.skipped()
+                        + " RepairedRoot=" + sanitize(repRoot));
             } catch (Exception e) {
-                out.println("500 REPAIR_ERROR " + e.getMessage());
+                out.println("500 REPAIR_ERROR " + sanitize(e.getMessage()));
             }
         }
 
@@ -298,11 +353,15 @@ public class AutoDebugServer implements Runnable {
                 server.sessionDAO.saveVerificationState(sessionId, report, ver, server.verificationDAO);
                 out.println("200 VERIFY_COMPLETE Verified=" + (ver.isFullyVerified() ? "PASSED" : "FAILED")
                         + " VerifiedCount=" + report.countVerified()
+                        + " FailedCount=" + report.countVerificationFailed()
+                        + " UnverifiableCount=" + report.countUnverifiable()
+                        + " TestTotal=" + ver.testTotal()
+                        + " TestFailed=" + ver.testFailed()
                         + " Compilation=" + (ver.compilationPassed() ? "Passed" : "Failed")
                         + " Tests=" + (ver.testsPassed() ? "Passed" : "Failed")
-                        + " Details=" + ver.details());
+                        + " Details=" + sanitize(ver.details()));
             } catch (Exception e) {
-                out.println("500 VERIFICATION_ERROR " + e.getMessage());
+                out.println("500 VERIFICATION_ERROR " + sanitize(e.getMessage()));
             }
         }
 
@@ -325,6 +384,11 @@ public class AutoDebugServer implements Runnable {
             } catch (Exception e) {
                 out.println("500 EXPORT_ERROR " + e.getMessage());
             }
+        }
+
+        private static String sanitize(String s) {
+            if (s == null) return "";
+            return s.replace("\r\n", " | ").replace('\n', ' ').replace('\r', ' ').trim();
         }
 
         public void close() {

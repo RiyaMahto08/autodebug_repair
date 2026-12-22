@@ -163,7 +163,7 @@
         </p>
         <form action="${pageContext.request.contextPath}/scan" method="POST">
             <div class="form-row">
-                <input type="text" name="projectPath" placeholder="e.g. C:\Users\Lenovo\Desktop\autodebug_repair\demo_project" required />
+                <input type="text" name="projectPath" placeholder="Enter absolute path to a Java/Maven project (e.g. ./demo_project)" required />
                 <button type="submit">Run Autonomous Scan</button>
             </div>
         </form>

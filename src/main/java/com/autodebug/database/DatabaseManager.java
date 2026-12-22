@@ -215,10 +215,22 @@ public class DatabaseManager {
                     description TEXT NOT NULL,
                     original_snippet TEXT,
                     repaired_snippet TEXT,
+                    strategy VARCHAR(128),
                     applied_at TIMESTAMP NOT NULL,
                     FOREIGN KEY (session_id) REFERENCES scan_sessions(id) ON DELETE CASCADE
                 )
             """);
+
+            // Safely migrate pre-existing repair_records tables lacking the strategy column
+            try {
+                stmt.executeUpdate("ALTER TABLE repair_records ADD COLUMN IF NOT EXISTS strategy VARCHAR(128)");
+            } catch (SQLException ignoreOlderDialect) {
+                try {
+                    stmt.executeUpdate("ALTER TABLE repair_records ADD COLUMN strategy VARCHAR(128)");
+                } catch (SQLException ignoredAlreadyExists) {
+                    // Column already exists
+                }
+            }
 
             stmt.executeUpdate("""
                 CREATE TABLE IF NOT EXISTS verification_records (
@@ -229,6 +241,24 @@ public class DatabaseManager {
                     test_total INT NOT NULL,
                     test_failed INT NOT NULL,
                     details TEXT,
+                    verified_at TIMESTAMP NOT NULL,
+                    FOREIGN KEY (session_id) REFERENCES scan_sessions(id) ON DELETE CASCADE
+                )
+            """);
+
+            stmt.executeUpdate("""
+                CREATE TABLE IF NOT EXISTS issue_verification_records (
+                    id VARCHAR(64) PRIMARY KEY,
+                    session_id VARCHAR(64) NOT NULL,
+                    issue_id VARCHAR(64) NOT NULL,
+                    file_path VARCHAR(1024) NOT NULL,
+                    line_number INT NOT NULL,
+                    repair_strategy VARCHAR(128),
+                    repair_status VARCHAR(32) NOT NULL,
+                    verification_status VARCHAR(32) NOT NULL,
+                    reason TEXT,
+                    targeted_tests_run INT NOT NULL,
+                    targeted_tests_failed INT NOT NULL,
                     verified_at TIMESTAMP NOT NULL,
                     FOREIGN KEY (session_id) REFERENCES scan_sessions(id) ON DELETE CASCADE
                 )

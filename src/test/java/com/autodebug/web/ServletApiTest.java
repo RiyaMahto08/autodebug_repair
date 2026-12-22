@@ -141,7 +141,11 @@ class ServletApiTest {
             Map<String, Object> verifyJson = mapper.readValue(verifyResp.getContentAsString(), Map.class);
             assertEquals(Boolean.TRUE, verifyJson.get("verified"), "Details: " + verifyJson.get("details"));
             assertEquals(3, ((Number) verifyJson.get("verifiedCount")).intValue());
+            assertEquals(0, ((Number) verifyJson.get("failedCount")).intValue());
+            assertEquals(2, ((Number) verifyJson.get("unverifiableCount")).intValue());
             assertEquals(repairedRootStr, verifyJson.get("repairedRoot"));
+            List<Map<String, Object>> verResults = (List<Map<String, Object>>) verifyJson.get("issueVerifications");
+            assertEquals(5, verResults.size());
 
             // 4. Reload GET /scans/{id} and verify issue IDs match appliedChanges
             MockHttpServletRequest getReq = new MockHttpServletRequest("GET", "/servlet/api/scans/" + sessionId);
@@ -159,6 +163,15 @@ class ServletApiTest {
                 assertTrue(issueIds.contains(change.get("issueId")),
                         "Persisted RepairChange.issueId must match reloaded BugIssue.id");
             }
+
+            // 5. Verify individual issue lookup endpoint GET /issues/{issueId} works (no longer stub)
+            String sampleIssueId = (String) issues.get(0).get("id");
+            MockHttpServletRequest issueReq = new MockHttpServletRequest("GET", "/servlet/api/issues/" + sampleIssueId);
+            issueReq.setPathInfo("/issues/" + sampleIssueId);
+            MockHttpServletResponse issueResp = new MockHttpServletResponse();
+            servlet.service(issueReq, issueResp);
+            assertEquals(200, issueResp.getStatus());
+            assertTrue(issueResp.getContentAsString().contains(sampleIssueId));
         } finally {
             deleteTempDir(repairedRoot);
         }

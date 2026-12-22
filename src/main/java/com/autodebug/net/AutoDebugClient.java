@@ -74,6 +74,10 @@ public class AutoDebugClient implements Closeable {
         return sendCommand("GET_ISSUES " + sessionId);
     }
 
+    public String getVerifications(String sessionId) throws IOException {
+        return sendCommand("GET_VERIFICATIONS " + sessionId);
+    }
+
     public String requestReport(String sessionId) throws IOException {
         return sendCommand("GET_REPORT " + sessionId);
     }

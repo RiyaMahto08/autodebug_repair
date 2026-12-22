@@ -125,6 +125,11 @@ class NetworkingTest {
                 assertTrue(verifyResponse.startsWith("200 VERIFY_COMPLETE"), "Expected VERIFY_COMPLETE, got: " + verifyResponse);
                 assertTrue(verifyResponse.contains("Verified=PASSED"), "Expected Verified=PASSED, got: " + verifyResponse);
                 assertTrue(verifyResponse.contains("VerifiedCount=3"), "Expected VerifiedCount=3, got: " + verifyResponse);
+                assertTrue(verifyResponse.contains("UnverifiableCount=2"), "Expected UnverifiableCount=2, got: " + verifyResponse);
+
+                String verificationsResponse = client.getVerifications(sessionId);
+                assertTrue(verificationsResponse.startsWith("200 VERIFICATIONS Total=5"),
+                        "Expected 5 individual verification records, got: " + verificationsResponse);
             } finally {
                 if (Files.exists(repairedRoot)) {
                     try (var stream = Files.walk(repairedRoot)) {

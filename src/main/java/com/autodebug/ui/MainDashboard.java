@@ -2,8 +2,10 @@ package com.autodebug.ui;
 
 import com.autodebug.database.DatabaseManager;
 import com.autodebug.database.ScanSessionDAO;
+import com.autodebug.database.VerificationDAO;
 import com.autodebug.model.BugIssue;
 import com.autodebug.model.BugReport;
+import com.autodebug.model.VerificationStatus;
 import com.autodebug.net.AutoDebugClient;
 import com.autodebug.net.AutoDebugServer;
 import com.autodebug.net.NetworkHealthChecker;
@@ -32,6 +34,8 @@ import javax.swing.tree.DefaultTreeModel;
 import java.awt.*;
 import java.awt.event.MouseAdapter;
 import java.awt.event.MouseEvent;
+import java.awt.event.WindowAdapter;
+import java.awt.event.WindowEvent;
 import java.io.File;
 import java.io.IOException;
 import java.net.URI;
@@ -86,6 +90,7 @@ public class MainDashboard extends JFrame {
 
     // ── Backend Services ─────────────────────────────────────────────────────
     private final ScanSessionDAO sessionDAO = new ScanSessionDAO();
+    private final VerificationDAO verificationDAO = new VerificationDAO();
     private AutoDebugServer tcpServer = null;
     private AutoDebugClient tcpClient = null;
 
@@ -115,6 +120,7 @@ public class MainDashboard extends JFrame {
     private JLabel lblRepairsAttempted;
     private JLabel lblRepairsSucceeded;
     private JLabel lblRepairsFailed;
+    private JLabel lblRepairsUnverifiable;
     private JLabel lblVerificationResult;
     private JLabel lblDuration;
 
@@ -174,6 +180,20 @@ public class MainDashboard extends JFrame {
 
         resetStats();
         refreshRecentScansList();
+
+        addWindowListener(new WindowAdapter() {
+            @Override
+            public void windowClosing(WindowEvent e) {
+                if (tcpClient != null) {
+                    tcpClient.close();
+                    tcpClient = null;
+                }
+                if (tcpServer != null) {
+                    tcpServer.stop();
+                    tcpServer = null;
+                }
+            }
+        });
     }
 
     // ── Menu Bar (Section B: JMenuBar, JMenu, JMenuItem) ──────────────────────
@@ -445,11 +465,11 @@ public class MainDashboard extends JFrame {
 
         btnStartServer.addActionListener(e -> {
             startSocketServer(9876);
-            lblSocketServerState.setText("Server: Port 9876");
-            lblSocketServerState.setForeground(new Color(0x34, 0xD3, 0x99));
-            btnStartServer.setEnabled(false);
-            btnStopServer.setEnabled(true);
-            appendSocketLog("[SERVER] ServerSocket listening on port 9876");
+            if (tcpServer != null && tcpServer.isRunning()) {
+                appendSocketLog("[SERVER] ServerSocket listening on port 9876");
+            } else {
+                appendSocketLog("[ERROR] Failed to start ServerSocket on port 9876");
+            }
         });
 
         btnStopServer.addActionListener(e -> {
@@ -673,20 +693,21 @@ public class MainDashboard extends JFrame {
     // ── Stat cards ────────────────────────────────────────────────────────────
 
     private JPanel buildStatsRow() {
-        JPanel row = new JPanel(new GridLayout(1, 11, 6, 0));
+        JPanel row = new JPanel(new GridLayout(1, 12, 6, 0));
         row.setOpaque(false);
 
-        lblFilesCount         = buildStatCard("FILES",     "0", ACCENT_PURPLE, row);
-        lblTotalCount         = buildStatCard("ISSUES",    "0", ACCENT_BLUE,   row);
-        lblCriticalCount      = buildStatCard("CRITICAL",  "0", COL_CRITICAL,  row);
-        lblHighCount          = buildStatCard("HIGH",      "0", COL_HIGH,      row);
-        lblMediumCount        = buildStatCard("MEDIUM",    "0", COL_MEDIUM,    row);
-        lblLowCount           = buildStatCard("LOW",       "0", COL_LOW,       row);
-        lblRepairsAttempted   = buildStatCard("ATTEMPTED", "0", TEXT_SECONDARY,row);
-        lblRepairsSucceeded   = buildStatCard("REPAIRED",  "0", new Color(0x22, 0xC5, 0x5E), row);
-        lblRepairsFailed      = buildStatCard("FAILED",    "0", new Color(0xEF, 0x44, 0x44), row);
-        lblVerificationResult = buildStatCard("VERIFIED",  "—", new Color(0x38, 0xBD, 0xF8), row);
-        lblDuration           = buildStatCard("SCAN TIME", "—", TEXT_SECONDARY,row);
+        lblFilesCount          = buildStatCard("FILES",        "0", ACCENT_PURPLE, row);
+        lblTotalCount          = buildStatCard("ISSUES",       "0", ACCENT_BLUE,   row);
+        lblCriticalCount       = buildStatCard("CRITICAL",     "0", COL_CRITICAL,  row);
+        lblHighCount           = buildStatCard("HIGH",         "0", COL_HIGH,      row);
+        lblMediumCount         = buildStatCard("MEDIUM",       "0", COL_MEDIUM,    row);
+        lblLowCount            = buildStatCard("LOW",          "0", COL_LOW,       row);
+        lblRepairsAttempted    = buildStatCard("ATTEMPTED",    "0", TEXT_SECONDARY,row);
+        lblRepairsSucceeded    = buildStatCard("APPLIED",      "0", new Color(0x22, 0xC5, 0x5E), row);
+        lblRepairsFailed       = buildStatCard("FAILED",       "0", new Color(0xEF, 0x44, 0x44), row);
+        lblRepairsUnverifiable = buildStatCard("UNVERIFIABLE", "0", COL_MEDIUM,    row);
+        lblVerificationResult  = buildStatCard("VERIFIED",     "—", new Color(0x38, 0xBD, 0xF8), row);
+        lblDuration            = buildStatCard("SCAN TIME",    "—", TEXT_SECONDARY,row);
 
         return row;
     }
@@ -798,11 +819,14 @@ public class MainDashboard extends JFrame {
         rbIsolatedMode.setOpaque(false);
         rbIsolatedMode.setForeground(TEXT_PRIMARY);
         rbIsolatedMode.setFont(FONT_SMALL);
+        rbIsolatedMode.setToolTipText("All repairs strictly run in an isolated temporary copy; original project files are never modified.");
 
-        rbDirectMode = new JRadioButton("Direct Mode", false);
+        rbDirectMode = new JRadioButton("Direct Mode (Disabled)", false);
         rbDirectMode.setOpaque(false);
-        rbDirectMode.setForeground(TEXT_PRIMARY);
+        rbDirectMode.setForeground(TEXT_SECONDARY);
         rbDirectMode.setFont(FONT_SMALL);
+        rbDirectMode.setEnabled(false);
+        rbDirectMode.setToolTipText("Disabled by safety policy: original project files are never modified.");
 
         ButtonGroup bgMode = new ButtonGroup();
         bgMode.add(rbIsolatedMode);
@@ -1053,6 +1077,7 @@ public class MainDashboard extends JFrame {
         btnRepair.setEnabled(false);
         btnExport.setEnabled(false);
         btnSaveDb.setEnabled(false);
+        currentSessionId = null;
         progressBar.setValue(0);
         progressBar.setString("Scanning…");
         tableModel.clearIssues();
@@ -1138,6 +1163,15 @@ public class MainDashboard extends JFrame {
             protected RepairAndVerifyResult doInBackground() {
                 RepairEngine.RepairResult repairResult = repairEngine.repair(lastReport, null);
                 VerificationEngine.VerificationResult verificationResult = verifier.verify(lastReport);
+                if (currentSessionId != null) {
+                    try {
+                        sessionDAO.saveRepairState(currentSessionId, lastReport);
+                        sessionDAO.saveVerificationState(currentSessionId, lastReport, verificationResult, verificationDAO);
+                    } catch (SQLException e) {
+                        log.warn("Could not auto-persist repair/verification state for session {}: {}",
+                                currentSessionId, e.getMessage());
+                    }
+                }
                 return new RepairAndVerifyResult(repairResult, verificationResult, lastReport.getRepairedRoot());
             }
 
@@ -1149,24 +1183,39 @@ public class MainDashboard extends JFrame {
                     RepairEngine.RepairResult rep = res.repairResult();
                     VerificationEngine.VerificationResult ver = res.verificationResult();
 
+                    populateResults(lastReport);
                     lblRepairsAttempted.setText(String.valueOf(rep.attempted()));
-                    lblRepairsSucceeded.setText(String.valueOf(rep.succeeded()));
+                    lblRepairsSucceeded.setText(String.valueOf(rep.applied()));
                     lblRepairsFailed.setText(String.valueOf(rep.failed()));
-                    lblVerificationResult.setText(ver.isFullyVerified() ? "PASSED" : "FAILED");
-                    lblVerificationResult.setForeground(ver.isFullyVerified() ? COL_LOW : COL_CRITICAL);
+                    if (lblRepairsUnverifiable != null) {
+                        lblRepairsUnverifiable.setText(String.valueOf(ver.unverifiableCount()));
+                    }
+                    if (ver.isFullyVerified()) {
+                        lblVerificationResult.setText("PASSED");
+                        lblVerificationResult.setForeground(COL_LOW);
+                    } else if (ver.verifiedCount() > 0 && ver.failedCount() == 0) {
+                        lblVerificationResult.setText("PARTIAL (" + ver.verifiedCount() + ")");
+                        lblVerificationResult.setForeground(COL_MEDIUM);
+                    } else if (ver.failedCount() > 0) {
+                        lblVerificationResult.setText("FAILED");
+                        lblVerificationResult.setForeground(COL_CRITICAL);
+                    } else {
+                        lblVerificationResult.setText("UNVERIFIABLE");
+                        lblVerificationResult.setForeground(COL_MEDIUM);
+                    }
 
                     tableModel.fireTableDataChanged();
-                    populateResults(lastReport);
                     showIssueDetail();
 
                     if (ver.isFullyVerified()) {
-                        setStatus(String.format("Repaired & Verified: %d fixed | %s",
-                                rep.succeeded(), ver.details()));
+                        setStatus(String.format("Repaired & Verified: %d applied, %d verified, %d failed, %d unverifiable | %s",
+                                rep.applied(), ver.verifiedCount(), ver.failedCount(), ver.unverifiableCount(), ver.details()));
                         showInfoDialog(String.format("""
                                         Auto-Repair & Verification Complete!
                                         
-                                        • Repairs Applied: %d
-                                        • Skipped/Unchanged: %d
+                                        • Attempted: %d
+                                        • Applied: %d (Repair Failed: %d, Skipped: %d)
+                                        • Individually Verified: %d | Failed: %d | Unverifiable: %d
                                         • Isolated Repaired Project: %s
                                         
                                         Verification Status: PASSED
@@ -1176,8 +1225,13 @@ public class MainDashboard extends JFrame {
                                         
                                         The original project files were left untouched.
                                         """,
-                                        rep.succeeded(),
-                                        rep.failed(),
+                                        rep.attempted(),
+                                        rep.applied(),
+                                        rep.repairFailed(),
+                                        rep.skipped(),
+                                        ver.verifiedCount(),
+                                        ver.failedCount(),
+                                        ver.unverifiableCount(),
                                         res.isolatedRoot() != null ? res.isolatedRoot().toAbsolutePath() : "N/A",
                                         ver.compilationPassed() ? "Passed" : "Failed",
                                         ver.testsPassed() ? "Passed" : "Failed",
@@ -1186,29 +1240,40 @@ public class MainDashboard extends JFrame {
                                         ver.details()),
                                 "AutoDebug — Repair & Verification Succeeded");
                     } else {
-                        setStatus("Repair verification failed: " + ver.details());
+                        setStatus("Repair verification finished with issues: " + ver.details());
                         showWarningDialog(String.format("""
-                                        Auto-Repair Verification Failed!
+                                        Auto-Repair Verification Notice!
                                         
-                                        • Repairs Attempted: %d
+                                        • Attempted: %d | Applied: %d | Repair Failed: %d | Skipped: %d
+                                        • Individually Verified: %d | Failed: %d | Unverifiable: %d
                                         • Isolated Repaired Project: %s
                                         
-                                        Verification Status: FAILED
+                                        Verification Status: %s
                                         • Compilation: %s
                                         • Tests: %s (Ran: %d, Failed: %d)
+                                        • New Compile Errors: %d | New Test Failures: %d
                                         • Details: %s
                                         
-                                        Changes were NOT marked as verified because verification failed.
+                                        Only repairs with real passing evidence were marked VERIFIED.
                                         Original project files were not modified.
                                         """,
                                         rep.attempted(),
+                                        rep.applied(),
+                                        rep.repairFailed(),
+                                        rep.skipped(),
+                                        ver.verifiedCount(),
+                                        ver.failedCount(),
+                                        ver.unverifiableCount(),
                                         res.isolatedRoot() != null ? res.isolatedRoot().toAbsolutePath() : "N/A",
+                                        ver.failedCount() > 0 ? "FAILED" : "UNVERIFIABLE",
                                         ver.compilationPassed() ? "Passed" : "Failed",
                                         ver.testsPassed() ? "Passed" : "Failed",
                                         ver.testTotal(),
                                         ver.testFailed(),
+                                        ver.newlyIntroducedCompileErrors(),
+                                        ver.newlyIntroducedTestFailures(),
                                         ver.details()),
-                                "AutoDebug — Verification Failed");
+                                "AutoDebug — Verification Notice");
                     }
                 } catch (Exception ex) {
                     log.error("Repair or verification failed", ex);
@@ -1237,6 +1302,10 @@ public class MainDashboard extends JFrame {
         SwingWorker<String, Void> worker = new SwingWorker<>() {
             @Override
             protected String doInBackground() throws SQLException {
+                if (currentSessionId != null && sessionDAO.loadBugReport(currentSessionId).isPresent()) {
+                    sessionDAO.saveRepairState(currentSessionId, lastReport);
+                    return currentSessionId;
+                }
                 return sessionDAO.saveBugReport(lastReport);
             }
 
@@ -1405,25 +1474,39 @@ public class MainDashboard extends JFrame {
     }
 
     private void showNetworkDiagnostics() {
-        String host = NetworkUtils.getLocalHostName();
-        String ip = NetworkUtils.getLocalHostAddress();
-        boolean reachable = NetworkUtils.isHostReachable("localhost", 1000);
-        NetworkHealthChecker.HealthResult hr = NetworkHealthChecker.checkEndpoint("http://localhost:8080/servlet/api/status", 1000);
+        setStatus("Running network diagnostics…");
+        new SwingWorker<String, Void>() {
+            @Override
+            protected String doInBackground() {
+                String host = NetworkUtils.getLocalHostName();
+                String ip = NetworkUtils.getLocalHostAddress();
+                boolean reachable = NetworkUtils.isHostReachable("localhost", 1000);
+                NetworkHealthChecker.HealthResult hr = NetworkHealthChecker.checkEndpoint("http://localhost:8080/servlet/api/status", 1000);
+                return String.format("""
+                        AutoDebug Network Diagnostics:
+                        
+                        • Local Host Name: %s
+                        • Local Host IP: %s
+                        • Loopback Reachable: %s
+                        • Web Server (port 8080): %s (Status: %d, Latency: %d ms)
+                        • Socket Server: %s
+                        """,
+                        host, ip, reachable ? "Yes" : "No",
+                        hr.reachable() ? "Online" : "Offline", hr.statusCode(), hr.latencyMs(),
+                        (tcpServer != null && tcpServer.isRunning()) ? "Running on port " + tcpServer.getBoundPort() : "Stopped"
+                );
+            }
 
-        String msg = String.format("""
-                AutoDebug Network Diagnostics:
-                
-                • Local Host Name: %s
-                • Local Host IP: %s
-                • Loopback Reachable: %s
-                • Web Server (port 8080): %s (Status: %d, Latency: %d ms)
-                • Socket Server: %s
-                """,
-                host, ip, reachable ? "Yes" : "No",
-                hr.reachable() ? "Online" : "Offline", hr.statusCode(), hr.latencyMs(),
-                (tcpServer != null && tcpServer.isRunning()) ? "Running on port " + tcpServer.getBoundPort() : "Stopped"
-        );
-        JOptionPane.showMessageDialog(this, msg, "Network Diagnostics", JOptionPane.INFORMATION_MESSAGE);
+            @Override
+            protected void done() {
+                try {
+                    setStatus("Network diagnostics complete.");
+                    showInfoDialog(get(), "Network Diagnostics");
+                } catch (Exception e) {
+                    setStatus("Network diagnostics failed: " + e.getMessage());
+                }
+            }
+        }.execute();
     }
 
     private void openWebUrl(String url) {
@@ -1524,16 +1607,31 @@ public class MainDashboard extends JFrame {
         lblTotalCount   .setText(String.valueOf(report.getTotalIssues()));
         lblFilesCount   .setText(String.valueOf(report.getFilesScanned()));
         lblDuration     .setText(report.getScanDurationMs() + "ms");
+        if (lblRepairsAttempted != null) {
+            lblRepairsAttempted.setText(String.valueOf(report.countAttempted()));
+        }
         if (lblRepairsSucceeded != null) {
-            lblRepairsSucceeded.setText(String.valueOf(report.countRepaired()));
+            lblRepairsSucceeded.setText(String.valueOf(report.countApplied()));
+        }
+        if (lblRepairsFailed != null) {
+            lblRepairsFailed.setText(String.valueOf(report.countVerificationFailed()));
+        }
+        if (lblRepairsUnverifiable != null) {
+            lblRepairsUnverifiable.setText(String.valueOf(report.countUnverifiable()));
         }
         if (lblVerificationResult != null) {
-            if (report.countVerified() > 0) {
+            long verified = report.countVerified();
+            long failed = report.countVerificationFailed();
+            long unverifiable = report.countUnverifiable();
+            if (verified > 0 && failed == 0 && report.countApplied() == verified) {
                 lblVerificationResult.setText("PASSED");
                 lblVerificationResult.setForeground(COL_LOW);
-            } else if (report.countRepaired() > 0) {
+            } else if (failed > 0) {
                 lblVerificationResult.setText("FAILED");
                 lblVerificationResult.setForeground(COL_CRITICAL);
+            } else if (unverifiable > 0 && report.countApplied() > 0) {
+                lblVerificationResult.setText("UNVERIFIABLE");
+                lblVerificationResult.setForeground(COL_MEDIUM);
             }
         }
     }
@@ -1541,7 +1639,7 @@ public class MainDashboard extends JFrame {
     private void resetStats() {
         for (JLabel l : new JLabel[]{lblCriticalCount, lblHighCount, lblMediumCount,
                 lblLowCount, lblTotalCount, lblFilesCount,
-                lblRepairsAttempted, lblRepairsSucceeded, lblRepairsFailed}) {
+                lblRepairsAttempted, lblRepairsSucceeded, lblRepairsFailed, lblRepairsUnverifiable}) {
             if (l != null) l.setText("0");
         }
         if (lblDuration != null) lblDuration.setText("—");
@@ -1558,20 +1656,21 @@ public class MainDashboard extends JFrame {
         BugIssue issue = tableModel.getIssueAt(modelRow);
         if (issue == null) return;
 
-        String repStatus = issue.isRepaired() ? "Repaired (applied to isolated working copy)" : "Not Repaired";
-        String verStatus;
-        if (issue.isVerified()) {
-            verStatus = "Verified (Passed compilation & automated test suite)";
-        } else if (issue.isRepaired()) {
-            verStatus = "Verification Failed (Compilation or automated test check failed)";
-        } else {
-            verStatus = "Unverified (Repair was not attempted or not supported)";
-        }
+        String repStatus = issue.isRepaired()
+                ? "Repaired (applied to isolated working copy)"
+                : ("FAILED".equals(issue.getRepairStatus()) ? "Repair Failed" : "Not Repaired");
+        String strategy = issue.getRepairStrategy() != null ? issue.getRepairStrategy() : "NONE";
+        VerificationStatus vs = issue.getVerificationStatus();
+        String verStatus = vs.name() + (issue.getVerificationReason() != null && !issue.getVerificationReason().isBlank()
+                ? " — " + issue.getVerificationReason()
+                : "");
 
         txtDescription.setText(
-                "[" + issue.getSeverity() + "] " + issue.getCategory() + "  •  " + issue.getSourceType() + "\n\n" +
+                "[" + issue.getSeverity() + "] " + issue.getCategory() + "  •  " + issue.getSourceType() + "\n" +
+                        "Issue ID: " + issue.getId() + "\n\n" +
                         "Issue Description:\n" + issue.getDescription() + "\n\n" +
                         "Location:\n" + issue.getFilePath() + " (Line " + issue.getLineNumber() + ")\n\n" +
+                        "Repair Strategy:\n" + strategy + "\n\n" +
                         "Repair Status:\n" + repStatus + "\n\n" +
                         "Verification Status:\n" + verStatus
         );
@@ -1728,7 +1827,12 @@ public class MainDashboard extends JFrame {
                 case 3 -> shortenPath(i.getFilePath());
                 case 4 -> i.getLineNumber();
                 case 5 -> i.isRepaired() ? "✅ Yes" : "— No";
-                case 6 -> i.isVerified() ? "✅ Passed" : (i.isRepaired() ? "❌ Failed" : "— Untested");
+                case 6 -> {
+                    if (i.isVerified()) yield "✅ Passed";
+                    if (i.getVerificationStatus() == VerificationStatus.FAILED) yield "❌ Failed";
+                    if (i.isRepaired()) yield "⚠ Unverifiable";
+                    yield "— Untested";
+                }
                 default -> "";
             };
         }

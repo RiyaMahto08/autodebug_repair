@@ -26,7 +26,7 @@ public class AutoDebugConfiguration {
         properties.setProperty("autodebug.engine.version", "1.0.0");
         properties.setProperty("autodebug.scanner.maxFiles", "5000");
         properties.setProperty("autodebug.repair.isolatedMode", "true");
-        properties.setProperty("autodebug.verification.timeoutSeconds", "60");
+        properties.setProperty("autodebug.verification.timeoutSeconds", "180");
         properties.setProperty("autodebug.server.port", "9876");
         properties.setProperty("autodebug.database.url", "jdbc:h2:./data/autodebug;MODE=MySQL;DATABASE_TO_UPPER=false;DB_CLOSE_DELAY=-1");
         properties.setProperty("autodebug.detectors.null_dereference", "true");

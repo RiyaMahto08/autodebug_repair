@@ -2,6 +2,8 @@ package com.autodebug.database;
 
 import com.autodebug.model.BugIssue;
 import com.autodebug.model.BugReport;
+import com.autodebug.model.RepairChange;
+import com.autodebug.model.RepairVerificationResult;
 import com.autodebug.verifier.VerificationEngine.VerificationResult;
 
 import java.nio.file.Path;
@@ -12,7 +14,9 @@ import java.sql.SQLException;
 import java.sql.Timestamp;
 import java.time.Instant;
 import java.util.ArrayList;
+import java.util.HashMap;
 import java.util.List;
+import java.util.Map;
 import java.util.Optional;
 import java.util.UUID;
 
@@ -39,12 +43,14 @@ public class ScanSessionDAO {
     private final ProjectDAO projectDAO;
     private final BugIssueDAO bugIssueDAO;
     private final RepairDAO repairDAO;
+    private final VerificationDAO verificationDAO;
 
     public ScanSessionDAO(DatabaseManager dbManager) {
         this.dbManager = dbManager;
         this.projectDAO = new ProjectDAO(dbManager);
         this.bugIssueDAO = new BugIssueDAO(dbManager);
         this.repairDAO = new RepairDAO(dbManager);
+        this.verificationDAO = new VerificationDAO(dbManager);
     }
 
     public ScanSessionDAO() {
@@ -87,6 +93,9 @@ public class ScanSessionDAO {
 
             bugIssueDAO.insertIssuesInTransaction(conn, sessionId, report.getIssues());
             repairDAO.insertRepairChangesInTransaction(conn, sessionId, report.getAppliedChanges());
+            if (!report.getIssueVerifications().isEmpty()) {
+                verificationDAO.saveIssueVerificationsInTransaction(conn, sessionId, report.getIssueVerifications());
+            }
 
             return sessionId;
         });
@@ -110,13 +119,16 @@ public class ScanSessionDAO {
 
             repairDAO.deleteBySessionIdInTransaction(conn, sessionId);
             repairDAO.insertRepairChangesInTransaction(conn, sessionId, report.getAppliedChanges());
+            // Clear stale verification rows when a fresh repair runs on an existing session
+            verificationDAO.saveIssueVerificationsInTransaction(conn, sessionId, report.getIssueVerifications());
             bugIssueDAO.updateStatusesInTransaction(conn, report.getIssues());
             return null;
         });
     }
 
     /**
-     * Persists a verification result and updated issue {@code verified} flags atomically.
+     * Persists an aggregate verification result, individual per-issue verification records,
+     * and updated issue {@code repaired}/{@code verified} flags atomically.
      */
     public void saveVerificationState(String sessionId,
                                       BugReport report,
@@ -124,6 +136,11 @@ public class ScanSessionDAO {
                                       VerificationDAO verificationDAO) throws SQLException {
         dbManager.executeInTransaction(conn -> {
             verificationDAO.saveVerificationInTransaction(conn, sessionId, result);
+            List<RepairVerificationResult> perIssue =
+                    (result.issueResults() != null && !result.issueResults().isEmpty())
+                            ? result.issueResults()
+                            : report.getIssueVerifications();
+            verificationDAO.saveIssueVerificationsInTransaction(conn, sessionId, perIssue);
             bugIssueDAO.updateStatusesInTransaction(conn, report.getIssues());
             return null;
         });
@@ -193,17 +210,39 @@ public class ScanSessionDAO {
 
                 // Load issues
                 List<BugIssue> issues = bugIssueDAO.findBySessionId(sessionId);
+                Map<String, BugIssue> issueById = new HashMap<>();
                 for (BugIssue issue : issues) {
                     report.addIssue(issue);
+                    issueById.put(issue.getId(), issue);
                 }
 
                 // Load repair records if any
                 List<RepairDAO.RepairRecord> repairs = repairDAO.findBySessionId(sessionId);
                 for (RepairDAO.RepairRecord r : repairs) {
-                    report.addAppliedChange(new com.autodebug.model.RepairChange(
+                    report.addAppliedChange(new RepairChange(
                             r.issueId(), r.filePath(), r.lineNumber(), r.description(),
-                            r.originalSnippet(), r.repairedSnippet()
+                            r.originalSnippet(), r.repairedSnippet(), r.strategy()
                     ));
+                    BugIssue linked = issueById.get(r.issueId());
+                    if (linked != null && linked.getRepairStrategy() == null) {
+                        linked.setRepairStrategy(r.strategy());
+                        if (linked.isRepaired()) {
+                            linked.setRepairStatus("APPLIED");
+                        }
+                    }
+                }
+
+                // Load individual verification records if any
+                List<RepairVerificationResult> verResults = verificationDAO.findIssueVerificationsBySessionId(sessionId);
+                report.setIssueVerifications(verResults);
+                for (RepairVerificationResult vr : verResults) {
+                    BugIssue linked = issueById.get(vr.issueId());
+                    if (linked != null) {
+                        linked.setRepairStrategy(vr.repairStrategy());
+                        linked.setRepairStatus(vr.repairStatus());
+                        linked.setVerificationStatus(vr.status());
+                        linked.setVerificationReason(vr.reason());
+                    }
                 }
 
                 return Optional.of(report);

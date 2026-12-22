@@ -22,6 +22,7 @@ public final class BugReport {
     private final Instant scannedAt;
     private final List<BugIssue> issues = new ArrayList<>();
     private final List<RepairChange> appliedChanges = new ArrayList<>();
+    private final List<RepairVerificationResult> issueVerifications = new ArrayList<>();
     private Path repairedRoot = null;
     private int filesScanned = 0;
     private long scanDurationMs = 0;
@@ -36,6 +37,15 @@ public final class BugReport {
 
     public void addIssue(BugIssue issue) { issues.add(issue); }
     public void addAppliedChange(RepairChange change) { appliedChanges.add(change); }
+    public void clearAppliedChanges() { appliedChanges.clear(); }
+    public void addIssueVerification(RepairVerificationResult result) { issueVerifications.add(result); }
+    public void clearIssueVerifications() { issueVerifications.clear(); }
+    public void setIssueVerifications(List<RepairVerificationResult> results) {
+        issueVerifications.clear();
+        if (results != null) {
+            issueVerifications.addAll(results);
+        }
+    }
     public void setRepairedRoot(Path root) { this.repairedRoot = root; }
     public void setFilesScanned(int n)   { this.filesScanned = n; }
     public void setScanDurationMs(long ms) { this.scanDurationMs = ms; }
@@ -44,6 +54,7 @@ public final class BugReport {
 
     public List<BugIssue> getIssues() { return Collections.unmodifiableList(issues); }
     public List<RepairChange> getAppliedChanges() { return Collections.unmodifiableList(appliedChanges); }
+    public List<RepairVerificationResult> getIssueVerifications() { return Collections.unmodifiableList(issueVerifications); }
     public Path getRepairedRoot() { return repairedRoot; }
 
     public Map<BugIssue.Severity, Long> countBySeverity() {
@@ -60,8 +71,49 @@ public final class BugReport {
         return issues.stream().filter(BugIssue::isRepaired).count();
     }
 
+    public long countApplied() {
+        return countRepaired();
+    }
+
+    public long countAttempted() {
+        long withStatus = issues.stream().filter(i -> i.getRepairStatus() != null).count();
+        if (withStatus > 0) return withStatus;
+        if (!issueVerifications.isEmpty()) return issueVerifications.size();
+        return countRepaired();
+    }
+
     public long countVerified() {
         return issues.stream().filter(BugIssue::isVerified).count();
+    }
+
+    public long countVerificationFailed() {
+        if (!issueVerifications.isEmpty()) {
+            return issueVerifications.stream()
+                    .filter(v -> v.status() == VerificationStatus.FAILED)
+                    .count();
+        }
+        return issues.stream()
+                .filter(i -> i.getVerificationStatus() == VerificationStatus.FAILED)
+                .count();
+    }
+
+    public long countUnverifiable() {
+        if (!issueVerifications.isEmpty()) {
+            return issueVerifications.stream()
+                    .filter(v -> v.status() == VerificationStatus.UNVERIFIABLE)
+                    .count();
+        }
+        return issues.stream()
+                .filter(i -> i.getVerificationStatus() == VerificationStatus.UNVERIFIABLE)
+                .count();
+    }
+
+    public long countRepairFailed() {
+        return issues.stream().filter(i -> "FAILED".equals(i.getRepairStatus())).count();
+    }
+
+    public long countRepairSkipped() {
+        return issues.stream().filter(i -> "SKIPPED".equals(i.getRepairStatus())).count();
     }
 
     // ── Getters ──────────────────────────────────────────────────────────────

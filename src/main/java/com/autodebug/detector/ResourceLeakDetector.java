@@ -42,9 +42,6 @@ public class ResourceLeakDetector extends AbstractBugDetector {
         List<BugIssue> issues = new ArrayList<>();
 
         cu.findAll(MethodDeclaration.class).forEach(method -> {
-            boolean hasTryWithResources = method.findAll(TryStmt.class).stream()
-                    .anyMatch(t -> !t.getResources().isEmpty());
-
             method.findAll(ObjectCreationExpr.class).forEach(creation -> {
                 String type = creation.getTypeAsString();
                 if (!CLOSEABLE_TYPES.contains(type)) return;

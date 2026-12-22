@@ -36,6 +36,9 @@ public class RepairRecordEntity {
     @Column(name = "repaired_snippet", columnDefinition = "TEXT")
     private String repairedSnippet;
 
+    @Column(name = "strategy", length = 128)
+    private String strategy;
+
     @Column(name = "applied_at", nullable = false)
     private Instant appliedAt;
 
@@ -78,6 +81,9 @@ public class RepairRecordEntity {
 
     public String getRepairedSnippet() { return repairedSnippet; }
     public void setRepairedSnippet(String repairedSnippet) { this.repairedSnippet = repairedSnippet; }
+
+    public String getStrategy() { return strategy; }
+    public void setStrategy(String strategy) { this.strategy = strategy; }
 
     public Instant getAppliedAt() { return appliedAt; }
     public void setAppliedAt(Instant appliedAt) { this.appliedAt = appliedAt; }

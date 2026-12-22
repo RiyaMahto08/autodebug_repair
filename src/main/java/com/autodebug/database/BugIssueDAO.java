@@ -9,6 +9,7 @@ import java.sql.SQLException;
 import java.sql.Timestamp;
 import java.util.ArrayList;
 import java.util.List;
+import java.util.Optional;
 
 /**
  * DAO demonstrating {@link PreparedStatement} batch operations, parameterized filtering,
@@ -89,6 +90,42 @@ public class BugIssueDAO {
             }
         }
         return list;
+    }
+
+    public Optional<BugIssue> findById(String issueId) throws SQLException {
+        if (issueId == null || issueId.isBlank()) {
+            return Optional.empty();
+        }
+        String sql = """
+            SELECT id, severity, category, source_type, file_path, line_number,
+                   description, suggested_fix, detected_at, repaired, verified
+            FROM bug_issues
+            WHERE id = ?
+        """;
+        try (Connection conn = dbManager.getConnection();
+             PreparedStatement ps = conn.prepareStatement(sql)) {
+            ps.setString(1, issueId);
+            try (ResultSet rs = ps.executeQuery()) {
+                if (rs.next()) {
+                    Timestamp ts = rs.getTimestamp("detected_at");
+                    BugIssue issue = new BugIssue(
+                            rs.getString("id"),
+                            BugIssue.Severity.valueOf(rs.getString("severity")),
+                            BugIssue.Category.valueOf(rs.getString("category")),
+                            BugIssue.SourceType.valueOf(rs.getString("source_type")),
+                            rs.getString("file_path"),
+                            rs.getInt("line_number"),
+                            rs.getString("description"),
+                            rs.getString("suggested_fix"),
+                            ts != null ? ts.toInstant() : null
+                    );
+                    issue.setRepaired(rs.getBoolean("repaired"));
+                    issue.setVerified(rs.getBoolean("verified"));
+                    return Optional.of(issue);
+                }
+            }
+        }
+        return Optional.empty();
     }
 
     public void updateStatusesInTransaction(Connection conn, List<BugIssue> issues) throws SQLException {

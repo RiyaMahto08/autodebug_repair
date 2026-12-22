@@ -60,6 +60,12 @@ public class ScanResultsServlet extends HttpServlet {
             req.setAttribute("report", report);
             req.setAttribute("issues", issues);
             req.setAttribute("verification", verOpt.orElse(null));
+            req.setAttribute("issueVerifications", report.getIssueVerifications());
+            req.setAttribute("attemptedCount", report.countAttempted());
+            req.setAttribute("appliedCount", report.countApplied());
+            req.setAttribute("verifiedCount", report.countVerified());
+            req.setAttribute("failedCount", report.countVerificationFailed());
+            req.setAttribute("unverifiableCount", report.countUnverifiable());
             req.setAttribute("activeTab", "results");
 
             req.getRequestDispatcher("/WEB-INF/jsp/scan-results.jsp").forward(req, resp);

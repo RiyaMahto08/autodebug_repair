@@ -9,6 +9,7 @@ import com.autodebug.model.BugIssue;
 import com.autodebug.model.BugReport;
 import com.autodebug.repair.DefaultRepairEngine;
 import com.autodebug.repair.RepairEngine;
+import com.autodebug.report.ReportSummaryHelper;
 import com.autodebug.scanner.BasicProjectScanner;
 import com.autodebug.verifier.DefaultVerificationEngine;
 import com.autodebug.verifier.VerificationEngine;
@@ -231,18 +232,8 @@ public class AutoDebugRestServlet extends HttpServlet {
             return;
         }
         BugReport report = reportOpt.get();
-        Map<String, Object> data = new LinkedHashMap<>();
-        data.put("sessionId", scanId);
-        data.put("projectName", report.getProjectName());
-        data.put("projectRoot", report.getProjectRoot().toString());
-        data.put("repairedRoot", report.getRepairedRoot() != null ? report.getRepairedRoot().toString() : null);
-        data.put("filesScanned", report.getFilesScanned());
-        data.put("totalIssues", report.getTotalIssues());
-        data.put("repairedCount", report.countRepaired());
-        data.put("verifiedCount", report.countVerified());
-        data.put("scanDurationMs", report.getScanDurationMs());
-        data.put("appliedChanges", report.getAppliedChanges());
-        data.put("issues", report.getIssues());
+        Map<String, Object> data = ReportSummaryHelper.buildScanPayload(scanId, report);
+        verificationDAO.findBySessionId(scanId).ifPresent(v -> data.put("verification", v));
 
         resp.setStatus(HttpServletResponse.SC_OK);
         resp.getWriter().write(mapper.writeValueAsString(data));
@@ -258,9 +249,14 @@ public class AutoDebugRestServlet extends HttpServlet {
         resp.getWriter().write(mapper.writeValueAsString(issues));
     }
 
-    private void handleGetIssueById(String issueId, HttpServletResponse resp) throws IOException {
-        // Find issue in recent sessions or return 404 if not found
-        sendError(resp, HttpServletResponse.SC_NOT_FOUND, "Query issue by ID not available individually, use /issues?sessionId=...");
+    private void handleGetIssueById(String issueId, HttpServletResponse resp) throws SQLException, IOException {
+        Optional<BugIssue> issueOpt = bugIssueDAO.findById(issueId);
+        if (issueOpt.isEmpty()) {
+            sendError(resp, HttpServletResponse.SC_NOT_FOUND, "Issue not found: " + issueId);
+            return;
+        }
+        resp.setStatus(HttpServletResponse.SC_OK);
+        resp.getWriter().write(mapper.writeValueAsString(issueOpt.get()));
     }
 
     private void handleRepair(String sessionId, HttpServletResponse resp) throws SQLException, IOException {
@@ -274,16 +270,21 @@ public class AutoDebugRestServlet extends HttpServlet {
         RepairEngine.RepairResult res = repairEngine.repair(report, null);
         sessionDAO.saveRepairState(sessionId, report);
 
+        boolean ok = report.getRepairedRoot() != null;
         Map<String, Object> result = new LinkedHashMap<>();
-        result.put("status", report.getRepairedRoot() != null ? "SUCCESS" : "FAILED");
+        result.put("status", ok ? "SUCCESS" : "FAILED");
         result.put("sessionId", sessionId);
         result.put("attempted", res.attempted());
+        result.put("applied", res.applied());
         result.put("succeeded", res.succeeded());
         result.put("failed", res.failed());
+        result.put("repairFailed", res.repairFailed());
+        result.put("skipped", res.skipped());
         result.put("repairedRoot", report.getRepairedRoot() != null ? report.getRepairedRoot().toString() : null);
         result.put("appliedChangesCount", report.getAppliedChanges().size());
+        result.put("appliedChanges", report.getAppliedChanges());
 
-        resp.setStatus(HttpServletResponse.SC_OK);
+        resp.setStatus(ok ? HttpServletResponse.SC_OK : HttpServletResponse.SC_INTERNAL_SERVER_ERROR);
         resp.getWriter().write(mapper.writeValueAsString(result));
     }
 
@@ -308,14 +309,22 @@ public class AutoDebugRestServlet extends HttpServlet {
         result.put("sessionId", sessionId);
         result.put("repairedRoot", report.getRepairedRoot() != null ? report.getRepairedRoot().toString() : null);
         result.put("verified", ver.isFullyVerified());
+        result.put("attemptedCount", report.countAttempted());
+        result.put("appliedCount", report.countApplied());
         result.put("verifiedCount", report.countVerified());
+        result.put("failedCount", report.countVerificationFailed());
+        result.put("unverifiableCount", report.countUnverifiable());
+        result.put("newlyIntroducedCompileErrors", ver.newlyIntroducedCompileErrors());
+        result.put("newlyIntroducedTestFailures", ver.newlyIntroducedTestFailures());
+        result.put("baselineCompared", ver.baselineCompared());
         result.put("compilationPassed", ver.compilationPassed());
         result.put("testsPassed", ver.testsPassed());
         result.put("testTotal", ver.testTotal());
         result.put("testFailed", ver.testFailed());
         result.put("details", ver.details());
+        result.put("issueVerifications", ver.issueResults());
 
-        resp.setStatus(missingOrInvalidRoot ? HttpServletResponse.SC_CONFLICT : HttpServletResponse.SC_OK);
+        resp.setStatus(missingOrInvalidRoot ? HttpServletResponse.SC_CONFLICT : HttpStatusCodeSafe(missingOrInvalidRoot));
         resp.getWriter().write(mapper.writeValueAsString(result));
     }
 
@@ -338,9 +347,14 @@ public class AutoDebugRestServlet extends HttpServlet {
         }
     }
 
+    private static int HttpStatusCodeSafe(boolean conflict) {
+        return conflict ? HttpServletResponse.SC_CONFLICT : HttpServletResponse.SC_OK;
+    }
+
     private void sendError(HttpServletResponse resp, int status, String message) throws IOException {
         resp.setStatus(status);
-        resp.getWriter().write("{\"error\": \"" + message.replace("\"", "\\\"") + "\"}");
+        String safe = (message != null && !message.isBlank()) ? message : "Internal server error";
+        resp.getWriter().write(mapper.writeValueAsString(Map.of("error", safe)));
     }
 
     @Override

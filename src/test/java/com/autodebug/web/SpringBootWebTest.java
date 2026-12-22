@@ -137,6 +137,8 @@ class SpringBootWebTest {
             assertEquals(Boolean.TRUE, verifyBody.get("compilationPassed"));
             assertEquals(Boolean.TRUE, verifyBody.get("testsPassed"));
             assertEquals(3L, ((Number) verifyBody.get("verifiedCount")).longValue());
+            assertEquals(0L, ((Number) verifyBody.get("failedCount")).longValue());
+            assertEquals(2L, ((Number) verifyBody.get("unverifiableCount")).longValue());
             assertEquals(repairedRootStr, verifyBody.get("repairedRoot"));
 
             // Reload via GET /api/scans/{id} and check ID preservation + RepairChange matching
@@ -146,6 +148,7 @@ class SpringBootWebTest {
             assertEquals(repairedRootStr, scanData.get("repairedRoot"));
             assertEquals(3L, ((Number) scanData.get("repairedCount")).longValue());
             assertEquals(3L, ((Number) scanData.get("verifiedCount")).longValue());
+            assertEquals(2L, ((Number) scanData.get("unverifiableCount")).longValue());
 
             List<BugIssue> issues = (List<BugIssue>) scanData.get("issues");
             List<RepairChange> changes = (List<RepairChange>) scanData.get("appliedChanges");
@@ -155,6 +158,12 @@ class SpringBootWebTest {
                 assertTrue(issueIds.contains(change.issueId()),
                         "RepairChange.issueId() must match reloaded BugIssue.getId()");
             }
+
+            // Check individual issue detail & verifications endpoints
+            ResponseEntity<?> detailResp = apiController.getIssueById(issues.get(0).getId());
+            assertEquals(HttpStatus.OK, detailResp.getStatusCode());
+            ResponseEntity<?> verListResp = apiController.getVerificationsBySession(sessionId);
+            assertEquals(HttpStatus.OK, verListResp.getStatusCode());
         } finally {
             deleteTempDir(repairedRoot);
         }

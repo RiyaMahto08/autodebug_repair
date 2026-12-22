@@ -56,6 +56,18 @@ public final class BugIssue {
     /** Whether the repair has been verified by compilation and tests. */
     private boolean verified;
 
+    /** Individual verification status (VERIFIED, FAILED, UNVERIFIABLE). */
+    private VerificationStatus verificationStatus;
+
+    /** Human-readable explanation of the individual verification outcome. */
+    private String verificationReason;
+
+    /** Name of the repair strategy used (or "NONE" when skipped). */
+    private String repairStrategy;
+
+    /** Repair execution status: APPLIED, FAILED, SKIPPED, or null before repair. */
+    private String repairStatus;
+
     /**
      * Full constructor preserving an existing identity and timestamp (used when
      * hydrating persisted issues from the database).
@@ -78,8 +90,12 @@ public final class BugIssue {
         this.description  = description;
         this.suggestedFix = suggestedFix;
         this.detectedAt   = detectedAt != null ? detectedAt : Instant.now();
-        this.repaired     = false;
-        this.verified     = false;
+        this.repaired           = false;
+        this.verified           = false;
+        this.verificationStatus = VerificationStatus.UNVERIFIABLE;
+        this.verificationReason = null;
+        this.repairStrategy     = null;
+        this.repairStatus       = null;
     }
 
     /**
@@ -124,7 +140,27 @@ public final class BugIssue {
     public boolean    isRepaired()      { return repaired; }
     public void       setRepaired(boolean repaired) { this.repaired = repaired; }
     public boolean    isVerified()      { return verified; }
-    public void       setVerified(boolean verified) { this.verified = verified; }
+    public void       setVerified(boolean verified) {
+        this.verified = verified;
+        if (verified) {
+            this.verificationStatus = VerificationStatus.VERIFIED;
+        } else if (this.verificationStatus == VerificationStatus.VERIFIED) {
+            this.verificationStatus = VerificationStatus.UNVERIFIABLE;
+        }
+    }
+    public VerificationStatus getVerificationStatus() {
+        return verificationStatus != null ? verificationStatus : (verified ? VerificationStatus.VERIFIED : VerificationStatus.UNVERIFIABLE);
+    }
+    public void setVerificationStatus(VerificationStatus verificationStatus) {
+        this.verificationStatus = verificationStatus != null ? verificationStatus : VerificationStatus.UNVERIFIABLE;
+        this.verified = (this.verificationStatus == VerificationStatus.VERIFIED);
+    }
+    public String getVerificationReason() { return verificationReason; }
+    public void setVerificationReason(String verificationReason) { this.verificationReason = verificationReason; }
+    public String getRepairStrategy() { return repairStrategy; }
+    public void setRepairStrategy(String repairStrategy) { this.repairStrategy = repairStrategy; }
+    public String getRepairStatus() { return repairStatus; }
+    public void setRepairStatus(String repairStatus) { this.repairStatus = repairStatus; }
 
     @Override
     public String toString() {

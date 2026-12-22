@@ -15,6 +15,8 @@ import jakarta.servlet.http.HttpServletResponse;
 import jakarta.servlet.http.HttpSession;
 
 import java.io.IOException;
+import java.net.URLEncoder;
+import java.nio.charset.StandardCharsets;
 import java.sql.SQLException;
 import java.util.Optional;
 
@@ -56,16 +58,23 @@ public class RepairServlet extends HttpServlet {
 
             HttpSession session = req.getSession(true);
             session.setAttribute("flashMessage", String.format(
-                    "Auto-Repair completed! Repairs: %d applied | Verification: %s (%s)",
-                    repairResult.succeeded(),
-                    verResult.isFullyVerified() ? "PASSED" : "FAILED",
+                    "Auto-Repair completed! Attempted: %d | Applied: %d | Verified: %d | Failed: %d | Unverifiable: %d | %s",
+                    repairResult.attempted(),
+                    repairResult.applied(),
+                    report.countVerified(),
+                    report.countVerificationFailed(),
+                    report.countUnverifiable(),
                     verResult.details()
             ));
 
-            resp.sendRedirect(req.getContextPath() + "/results?sessionId=" + sessionId);
+            resp.sendRedirect(req.getContextPath() + "/results?sessionId="
+                    + URLEncoder.encode(sessionId, StandardCharsets.UTF_8));
 
         } catch (SQLException e) {
-            resp.sendRedirect(req.getContextPath() + "/results?sessionId=" + sessionId + "&error=" + e.getMessage());
+            String err = URLEncoder.encode(e.getMessage() != null ? e.getMessage() : "Database error",
+                    StandardCharsets.UTF_8);
+            resp.sendRedirect(req.getContextPath() + "/results?sessionId="
+                    + URLEncoder.encode(sessionId, StandardCharsets.UTF_8) + "&error=" + err);
         }
     }
 }

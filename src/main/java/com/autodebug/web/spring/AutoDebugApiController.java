@@ -1,14 +1,17 @@
 package com.autodebug.web.spring;
 
+import com.autodebug.database.BugIssueDAO;
 import com.autodebug.database.DatabaseManager;
 import com.autodebug.database.ScanSessionDAO;
 import com.autodebug.database.VerificationDAO;
 import com.autodebug.entity.BugIssueEntity;
 import com.autodebug.entity.ProjectEntity;
 import com.autodebug.entity.ScanSessionEntity;
+import com.autodebug.model.BugIssue;
 import com.autodebug.model.BugReport;
 import com.autodebug.repair.DefaultRepairEngine;
 import com.autodebug.repair.RepairEngine;
+import com.autodebug.report.ReportSummaryHelper;
 import com.autodebug.repository.BugIssueRepository;
 import com.autodebug.repository.ProjectRepository;
 import com.autodebug.repository.ScanSessionRepository;
@@ -33,6 +36,7 @@ public class AutoDebugApiController {
     private final ScanSessionRepository sessionRepo;
     private final BugIssueRepository issueRepo;
     private final ScanSessionDAO sessionDAO = new ScanSessionDAO();
+    private final BugIssueDAO bugIssueDAO = new BugIssueDAO();
     private final VerificationDAO verificationDAO = new VerificationDAO();
     private final BasicProjectScanner scanner = new BasicProjectScanner();
     private final RepairEngine repairEngine = new DefaultRepairEngine();
@@ -87,27 +91,45 @@ public class AutoDebugApiController {
                 return ResponseEntity.notFound().build();
             }
             BugReport report = reportOpt.get();
-            Map<String, Object> data = new LinkedHashMap<>();
-            data.put("sessionId", id);
-            data.put("projectName", report.getProjectName());
-            data.put("projectRoot", report.getProjectRoot().toString());
-            data.put("repairedRoot", report.getRepairedRoot() != null ? report.getRepairedRoot().toString() : null);
-            data.put("filesScanned", report.getFilesScanned());
-            data.put("totalIssues", report.getTotalIssues());
-            data.put("repairedCount", report.countRepaired());
-            data.put("verifiedCount", report.countVerified());
-            data.put("scanDurationMs", report.getScanDurationMs());
-            data.put("appliedChanges", report.getAppliedChanges());
-            data.put("issues", report.getIssues());
+            Map<String, Object> data = ReportSummaryHelper.buildScanPayload(id, report);
+            verificationDAO.findBySessionId(id).ifPresent(v -> data.put("verification", v));
             return ResponseEntity.ok(data);
         } catch (SQLException e) {
-            return ResponseEntity.status(HttpStatus.INTERNAL_SERVER_ERROR).build();
+            return ResponseEntity.status(HttpStatus.INTERNAL_SERVER_ERROR)
+                    .body(Map.of("error", e.getMessage() != null ? e.getMessage() : "Database error"));
         }
     }
 
     @GetMapping("/issues/{sessionId}")
     public List<BugIssueEntity> getIssuesBySession(@PathVariable String sessionId) {
         return issueRepo.findBySessionIdOrderByLineNumberAsc(sessionId);
+    }
+
+    @GetMapping("/issues/detail/{issueId}")
+    public ResponseEntity<?> getIssueById(@PathVariable String issueId) {
+        try {
+            Optional<BugIssue> issueOpt = bugIssueDAO.findById(issueId);
+            return issueOpt.<ResponseEntity<?>>map(ResponseEntity::ok)
+                    .orElseGet(() -> ResponseEntity.status(HttpStatus.NOT_FOUND)
+                            .body(Map.of("error", "Issue not found: " + issueId)));
+        } catch (SQLException e) {
+            return ResponseEntity.status(HttpStatus.INTERNAL_SERVER_ERROR)
+                    .body(Map.of("error", e.getMessage() != null ? e.getMessage() : "Database error"));
+        }
+    }
+
+    @GetMapping("/verifications/{sessionId}")
+    public ResponseEntity<?> getVerificationsBySession(@PathVariable String sessionId) {
+        try {
+            Map<String, Object> data = new LinkedHashMap<>();
+            data.put("sessionId", sessionId);
+            data.put("summary", verificationDAO.findBySessionId(sessionId).orElse(null));
+            data.put("issueVerifications", verificationDAO.findIssueVerificationsBySessionId(sessionId));
+            return ResponseEntity.ok(data);
+        } catch (SQLException e) {
+            return ResponseEntity.status(HttpStatus.INTERNAL_SERVER_ERROR)
+                    .body(Map.of("error", e.getMessage() != null ? e.getMessage() : "Database error"));
+        }
     }
 
     @PostMapping("/scan")
@@ -155,14 +177,19 @@ public class AutoDebugApiController {
             sessionDAO.saveRepairState(sessionId, report);
 
             Map<String, Object> m = new LinkedHashMap<>();
-            m.put("status", report.getRepairedRoot() != null ? "SUCCESS" : "FAILED");
+            boolean ok = report.getRepairedRoot() != null;
+            m.put("status", ok ? "SUCCESS" : "FAILED");
             m.put("sessionId", sessionId);
             m.put("attempted", res.attempted());
+            m.put("applied", res.applied());
             m.put("succeeded", res.succeeded());
             m.put("failed", res.failed());
+            m.put("repairFailed", res.repairFailed());
+            m.put("skipped", res.skipped());
             m.put("repairedRoot", report.getRepairedRoot() != null ? report.getRepairedRoot().toString() : null);
             m.put("appliedChangesCount", report.getAppliedChanges().size());
-            return ResponseEntity.ok(m);
+            m.put("appliedChanges", report.getAppliedChanges());
+            return ResponseEntity.status(ok ? HttpStatus.OK : HttpStatus.INTERNAL_SERVER_ERROR).body(m);
         } catch (Exception e) {
             return ResponseEntity.status(HttpStatus.INTERNAL_SERVER_ERROR)
                     .body(Map.of("error", e.getMessage() != null ? e.getMessage() : e.getClass().getSimpleName()));
@@ -190,12 +217,20 @@ public class AutoDebugApiController {
             m.put("sessionId", sessionId);
             m.put("repairedRoot", report.getRepairedRoot() != null ? report.getRepairedRoot().toString() : null);
             m.put("verified", ver.isFullyVerified());
+            m.put("attemptedCount", report.countAttempted());
+            m.put("appliedCount", report.countApplied());
             m.put("verifiedCount", report.countVerified());
+            m.put("failedCount", report.countVerificationFailed());
+            m.put("unverifiableCount", report.countUnverifiable());
+            m.put("newlyIntroducedCompileErrors", ver.newlyIntroducedCompileErrors());
+            m.put("newlyIntroducedTestFailures", ver.newlyIntroducedTestFailures());
+            m.put("baselineCompared", ver.baselineCompared());
             m.put("compilationPassed", ver.compilationPassed());
             m.put("testsPassed", ver.testsPassed());
             m.put("testTotal", ver.testTotal());
             m.put("testFailed", ver.testFailed());
             m.put("details", ver.details());
+            m.put("issueVerifications", ver.issueResults());
             return ResponseEntity.status(missingOrInvalidRoot ? HttpStatus.CONFLICT : HttpStatus.OK).body(m);
         } catch (Exception e) {
             return ResponseEntity.status(HttpStatus.INTERNAL_SERVER_ERROR)

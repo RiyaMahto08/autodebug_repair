@@ -37,21 +37,10 @@ public class BugReportExporter {
 
     /** Returns a plain {@link java.util.Map} representation for serialisation. */
     private java.util.Map<String, Object> buildPayload(BugReport report) {
-        java.util.Map<String, Object> payload = new java.util.LinkedHashMap<>();
-        payload.put("projectName", report.getProjectName());
-        payload.put("projectRoot", report.getProjectRoot() != null ? report.getProjectRoot().toString() : "");
-        if (report.getRepairedRoot() != null) {
-            payload.put("repairedRoot", report.getRepairedRoot().toString());
-        }
+        java.util.Map<String, Object> payload = ReportSummaryHelper.buildScanPayload(null, report);
         payload.put("scannedAt", report.getScannedAt().toString());
-        payload.put("filesScanned", report.getFilesScanned());
-        payload.put("scanDurationMs", report.getScanDurationMs());
-        payload.put("totalIssues", report.getTotalIssues());
-        payload.put("repairedCount", report.countRepaired());
-        payload.put("verifiedCount", report.countVerified());
         payload.put("issuesBySeverity", report.countBySeverity());
-        payload.put("appliedChanges", report.getAppliedChanges());
-        payload.put("issues", report.getIssues());
+        payload.put("summary", ReportSummaryHelper.buildSummaryCounts(report));
         return payload;
     }
 }

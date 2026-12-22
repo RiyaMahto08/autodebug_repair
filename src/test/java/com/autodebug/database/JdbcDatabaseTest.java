@@ -3,6 +3,8 @@ package com.autodebug.database;
 import com.autodebug.model.BugIssue;
 import com.autodebug.model.BugReport;
 import com.autodebug.model.RepairChange;
+import com.autodebug.model.RepairVerificationResult;
+import com.autodebug.model.VerificationStatus;
 import com.autodebug.verifier.VerificationEngine;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.DisplayName;
@@ -176,21 +178,42 @@ class JdbcDatabaseTest {
                 .filter(i -> i.getId().equals(issue1.getId()))
                 .findFirst().orElseThrow().isRepaired());
 
-        // Verify verification state persistence updates verified flag and verification_records
+        // Verify verification state persistence updates verified flag, verification_records, and issue_verification_records
+        List<RepairVerificationResult> perIssue = List.of(
+                new RepairVerificationResult(
+                        issue1.getId(), "src/Service.java", 42,
+                        "StringComparisonRepairStrategy", "APPLIED",
+                        VerificationStatus.VERIFIED, "Targeted ServiceTest passed (1/1)", 1, 0),
+                new RepairVerificationResult(
+                        issue2.getId(), "src/Repo.java", 18,
+                        "NONE", "SKIPPED",
+                        VerificationStatus.UNVERIFIABLE, "No safe automated repair strategy", 0, 0)
+        );
         VerificationEngine.VerificationResult verResult = new VerificationEngine.VerificationResult(
-                true, true, 5, 0, "All tests passed"
+                true, true, 5, 0, "All tests passed", perIssue, 1, 0, 1, 0, 0, false
         );
         afterRepair.getIssues().stream().filter(BugIssue::isRepaired).forEach(i -> i.setVerified(true));
         sessionDAO.saveVerificationState(sessionId, afterRepair, verResult, verificationDAO);
 
         BugReport afterVerify = sessionDAO.loadBugReport(sessionId).orElseThrow();
         assertEquals(1, afterVerify.countVerified());
+        assertEquals(1, afterVerify.countUnverifiable());
+        assertEquals(2, afterVerify.getIssueVerifications().size());
+        assertEquals(issue1.getId(), bugIssueDAO.findById(issue1.getId()).orElseThrow().getId());
 
         Optional<VerificationDAO.StoredVerification> storedVer = verificationDAO.findBySessionId(sessionId);
         assertTrue(storedVer.isPresent());
         assertTrue(storedVer.get().compilationPassed());
         assertTrue(storedVer.get().testsPassed());
         assertEquals(5, storedVer.get().testTotal());
+
+        List<RepairVerificationResult> storedPerIssue = verificationDAO.findIssueVerificationsBySessionId(sessionId);
+        assertEquals(2, storedPerIssue.size());
+        assertTrue(storedPerIssue.stream().anyMatch(r ->
+                r.issueId().equals(issue1.getId()) && r.status() == VerificationStatus.VERIFIED
+                        && r.targetedTestsRun() == 1));
+        assertTrue(storedPerIssue.stream().anyMatch(r ->
+                r.issueId().equals(issue2.getId()) && r.status() == VerificationStatus.UNVERIFIABLE));
 
         // Verify invalid session ID fails explicitly on saveRepairState
         assertThrows(SQLException.class, () -> sessionDAO.saveRepairState("missing-session-id", afterVerify));

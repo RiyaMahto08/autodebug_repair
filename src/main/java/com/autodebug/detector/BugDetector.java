@@ -9,10 +9,8 @@ import java.util.List;
  * Contract for a single-concern bug detector.
  *
  * <p>Each implementation focuses on one category of defect (e.g.
- * null-pointer risks, resource leaks, dead code).  Detectors are
+ * null-pointer risks, resource leaks, empty catch blocks).  Detectors are
  * registered with the scanner and called once per parsed file.
- *
- * <p><b>STATUS: PLACEHOLDER — no implementations exist yet.</b>
  */
 public interface BugDetector {
 
