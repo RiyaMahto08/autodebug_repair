@@ -46,7 +46,7 @@ public class StringComparisonDetector extends AbstractBugDetector {
                     BugIssue.Category.LOGIC_ERROR,
                     filePath,
                     line,
-                    "String compared with '" + opStr + "' instead of .equals() — "
+                    "String compared with '" + opStr + "' (" + expr + ") instead of .equals() — "
                     + "this compares object references, not string content, "
                     + "and will produce incorrect results when the string is not interned.",
                     "Replace  '" + expr + "'  with:\n"

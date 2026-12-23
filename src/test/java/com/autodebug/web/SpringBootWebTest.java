@@ -1,5 +1,6 @@
 package com.autodebug.web;
 
+import com.autodebug.TestSampleProject;
 import com.autodebug.database.DatabaseManager;
 import com.autodebug.model.BugIssue;
 import com.autodebug.model.RepairChange;
@@ -10,6 +11,7 @@ import com.autodebug.web.spring.AutoDebugWebApplication;
 import org.junit.jupiter.api.BeforeAll;
 import org.junit.jupiter.api.DisplayName;
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.api.io.TempDir;
 import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.boot.test.context.SpringBootTest;
 import org.springframework.http.HttpStatus;
@@ -77,9 +79,9 @@ class SpringBootWebTest {
 
     @Test
     @DisplayName("REST API: Trigger scan creates exactly one session row with consistent UUID")
-    void testTriggerScanEndpoint() {
+    void testTriggerScanEndpoint(@TempDir Path tempParent) throws IOException {
         long sessionsBefore = sessionRepository.count();
-        Path demoPath = Path.of("demo_project").toAbsolutePath().normalize();
+        Path demoPath = TestSampleProject.create(tempParent);
         ResponseEntity<Map<String, Object>> response = apiController.triggerScan(
                 Map.of("projectPath", demoPath.toString())
         );
@@ -89,7 +91,7 @@ class SpringBootWebTest {
         assertNotNull(body);
         String sessionId = (String) body.get("sessionId");
         assertNotNull(sessionId);
-        assertEquals("demo_project", body.get("projectName"));
+        assertEquals("sample_project", body.get("projectName"));
         assertTrue((Integer) body.get("filesScanned") >= 3);
 
         // Exactly one session created, matching JPA entity and issues
@@ -102,8 +104,8 @@ class SpringBootWebTest {
     @Test
     @DisplayName("REST API: Separate Scan -> Repair -> Verify requests persist and reload repair state")
     @SuppressWarnings("unchecked")
-    void testSeparateRestScanRepairVerifyWorkflow() {
-        Path demoPath = Path.of("demo_project").toAbsolutePath().normalize();
+    void testSeparateRestScanRepairVerifyWorkflow(@TempDir Path tempParent) throws IOException {
+        Path demoPath = TestSampleProject.create(tempParent);
         ResponseEntity<Map<String, Object>> scanResp = apiController.triggerScan(
                 Map.of("projectPath", demoPath.toString())
         );

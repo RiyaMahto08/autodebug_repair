@@ -1,8 +1,10 @@
 package com.autodebug.scanner;
 
 import com.autodebug.collection.IssueSignatureSet;
+import com.autodebug.detector.ArrayIndexOutOfBoundsDetector;
 import com.autodebug.detector.BugDetector;
 import com.autodebug.detector.CompilationErrorDetector;
+import com.autodebug.detector.DivisionByZeroDetector;
 import com.autodebug.detector.EmptyCatchDetector;
 import com.autodebug.detector.MagicNumberDetector;
 import com.autodebug.detector.NullDereferenceDetector;
@@ -53,6 +55,8 @@ public class BasicProjectScanner implements ProjectScanner {
             new EmptyCatchDetector(),
             new ResourceLeakDetector(),
             new StringComparisonDetector(),
+            new DivisionByZeroDetector(),
+            new ArrayIndexOutOfBoundsDetector(),
             new MagicNumberDetector()
     );
 
@@ -143,10 +147,6 @@ public class BasicProjectScanner implements ProjectScanner {
                     // Skip common non-source directories to avoid reading build outputs
                     if (name.equals("target") || name.equals(".git") || name.equals(".svn")
                             || name.equals("build") || name.equals("out") || name.equals("node_modules")) {
-                        return FileVisitResult.SKIP_SUBTREE;
-                    }
-                    // Skip demo_project when scanning the parent repository
-                    if (!dir.equals(root) && name.equals("demo_project")) {
                         return FileVisitResult.SKIP_SUBTREE;
                     }
                     return FileVisitResult.CONTINUE;

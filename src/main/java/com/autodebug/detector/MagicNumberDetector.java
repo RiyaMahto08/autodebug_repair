@@ -3,6 +3,8 @@ package com.autodebug.detector;
 import com.autodebug.model.BugIssue;
 import com.github.javaparser.ast.CompilationUnit;
 import com.github.javaparser.ast.body.FieldDeclaration;
+import com.github.javaparser.ast.expr.ArrayAccessExpr;
+import com.github.javaparser.ast.expr.ArrayInitializerExpr;
 import com.github.javaparser.ast.expr.IntegerLiteralExpr;
 import com.github.javaparser.ast.expr.LongLiteralExpr;
 
@@ -34,8 +36,7 @@ public class MagicNumberDetector extends AbstractBugDetector {
         // ── Integer literals outside constant field declarations ───────────────
         cu.findAll(IntegerLiteralExpr.class).forEach(lit -> {
             if (ALLOWED_INTS.contains(lit.getValue())) return;
-            // Skip if directly inside a field declaration (those are OK as constants)
-            if (lit.findAncestor(FieldDeclaration.class).isPresent()) return;
+            if (shouldIgnoreLiteral(lit)) return;
 
             int line = lit.getRange().map(r -> r.begin.line).orElse(-1);
             String value = lit.getValue();
@@ -46,10 +47,9 @@ public class MagicNumberDetector extends AbstractBugDetector {
                     BugIssue.Category.STYLE,
                     filePath,
                     line,
-                    "Magic number '" + value + "' used directly in code — meaning is unclear.",
-                    "Extract to a named constant:\n"
-                    + "  private static final int MY_CONSTANT = " + value + ";\n"
-                    + "then use MY_CONSTANT in place of the literal."
+                    "Code quality finding — magic number '" + value + "' used directly in code (not a runtime defect).",
+                    "Optional refactoring: if '" + value + "' represents a domain rule or configuration threshold, "
+                    + "extract it to a meaningfully named constant."
             ));
         });
 
@@ -57,7 +57,7 @@ public class MagicNumberDetector extends AbstractBugDetector {
         cu.findAll(LongLiteralExpr.class).forEach(lit -> {
             String stripped = lit.getValue().replace("L", "").replace("l", "");
             if (ALLOWED_INTS.contains(stripped)) return;
-            if (lit.findAncestor(FieldDeclaration.class).isPresent()) return;
+            if (shouldIgnoreLiteral(lit)) return;
 
             int line = lit.getRange().map(r -> r.begin.line).orElse(-1);
             log.debug("MagicNumber(long) in {} at line {}: {}", filePath, line, lit.getValue());
@@ -67,13 +67,30 @@ public class MagicNumberDetector extends AbstractBugDetector {
                     BugIssue.Category.STYLE,
                     filePath,
                     line,
-                    "Magic number '" + lit.getValue() + "' used directly in code — meaning is unclear.",
-                    "Extract to a named constant:\n"
-                    + "  private static final long MY_CONSTANT = " + lit.getValue() + ";\n"
-                    + "then use MY_CONSTANT in place of the literal."
+                    "Code quality finding — magic number '" + lit.getValue() + "' used directly in code (not a runtime defect).",
+                    "Optional refactoring: if '" + lit.getValue() + "' represents a domain rule or configuration threshold, "
+                    + "extract it to a meaningfully named constant."
             ));
         });
 
         return issues;
+    }
+
+    /**
+     * Ignores literals that are contextually clear and should NOT be reported as
+     * magic numbers: field/constant declarations, array initializer elements
+     * (e.g. {@code {80, 75, 90}}), and direct array index expressions (e.g. {@code marks[3]}).
+     */
+    private static boolean shouldIgnoreLiteral(com.github.javaparser.ast.expr.LiteralExpr lit) {
+        if (lit.findAncestor(FieldDeclaration.class).isPresent()) {
+            return true;
+        }
+        if (lit.getParentNode().map(p -> p instanceof ArrayInitializerExpr).orElse(false)) {
+            return true;
+        }
+        if (lit.getParentNode().map(p -> p instanceof ArrayAccessExpr acc && acc.getIndex() == lit).orElse(false)) {
+            return true;
+        }
+        return false;
     }
 }

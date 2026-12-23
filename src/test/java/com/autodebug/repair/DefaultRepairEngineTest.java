@@ -107,13 +107,57 @@ class DefaultRepairEngineTest {
     }
 
     @Test
-    @DisplayName("Skips uncertain or speculative issues without modifying code")
+    @DisplayName("Skips unsupported NULL_POINTER issues without modifying code")
     void skipsUncertainIssues(@TempDir Path projectDir) throws Exception {
         String originalContent = """
                 package demo;
+                public class NpeDemo {
+                    public String crash() {
+                        return null.toString();
+                    }
+                }
+                """;
+        Path javaFile = projectDir.resolve("demo/NpeDemo.java");
+        Files.createDirectories(javaFile.getParent());
+        Files.writeString(javaFile, originalContent);
+
+        BugReport report = scanner.scan(projectDir, null);
+        assertEquals(1, report.getTotalIssues());
+        assertEquals(BugIssue.Category.NULL_POINTER, report.getIssues().get(0).getCategory());
+
+        RepairEngine.RepairResult result = repairEngine.repair(report, null);
+        Path isolatedRoot = report.getRepairedRoot();
+        try {
+            assertEquals(1, result.attempted());
+            assertEquals(0, result.succeeded());
+            assertEquals(1, result.failed());
+            assertEquals(1, result.skipped());
+            assertFalse(report.getIssues().get(0).isRepaired(), "Unsupported issues must not be marked repaired");
+            assertEquals(0, report.getAppliedChanges().size());
+            assertEquals(originalContent, Files.readString(isolatedRoot.resolve("demo/NpeDemo.java")));
+        } finally {
+            deleteTempDir(isolatedRoot);
+        }
+    }
+
+    @Test
+    @DisplayName("Repairs int, long, and multiple same-line magic numbers into unique static final constants")
+    void repairsMagicNumbersSafely(@TempDir Path projectDir) throws Exception {
+        String originalContent = """
+                package demo;
                 public class MagicDemo {
+                    private static final int EXISTING = 55;
                     public int getTimeout() {
-                        return 86400; // style issue
+                        return 80;
+                    }
+                    public long getLimit() {
+                        return 90000L;
+                    }
+                    public int sumTwo() {
+                        return 25 + 35;
+                    }
+                    public int reuseExisting() {
+                        return 55;
                     }
                 }
                 """;
@@ -122,16 +166,42 @@ class DefaultRepairEngineTest {
         Files.writeString(javaFile, originalContent);
 
         BugReport report = scanner.scan(projectDir, null);
-        assertEquals(1, report.getTotalIssues());
-        assertEquals(BugIssue.Category.STYLE, report.getIssues().get(0).getCategory());
+        assertEquals(5, report.getTotalIssues());
 
-        RepairEngine.RepairResult result = repairEngine.repair(report, null);
+        // Default bug-repair engine must skip STYLE magic numbers without extracting constants
+        RepairEngine.RepairResult defaultResult = repairEngine.repair(report, null);
+        Path defaultRoot = report.getRepairedRoot();
+        try {
+            assertEquals(0, defaultResult.applied(), "Default defect repair must NOT auto-extract magic numbers");
+            assertEquals(5, defaultResult.skipped());
+            assertEquals(originalContent, Files.readString(defaultRoot.resolve("demo/MagicDemo.java")));
+        } finally {
+            deleteTempDir(defaultRoot);
+        }
 
-        assertEquals(1, result.attempted());
-        assertEquals(0, result.succeeded());
-        assertEquals(1, result.failed());
-        assertFalse(report.getIssues().get(0).isRepaired(), "Uncertain issues must not be marked repaired");
-        assertEquals(0, report.getAppliedChanges().size());
+        // Explicit opt-in style refactoring still works via MagicNumberRepairStrategy
+        RepairEngine.RepairResult result = new DefaultRepairEngine(
+                java.util.List.of(new com.autodebug.repair.strategy.MagicNumberRepairStrategy())
+        ).repair(report, null);
+        Path repairedRoot = report.getRepairedRoot();
+        try {
+            assertEquals(5, result.applied());
+            assertEquals(0, result.repairFailed());
+            assertEquals(originalContent, Files.readString(javaFile), "Original file must remain untouched");
+            assertTrue(repairedRoot.getFileName().toString().contains("-autodebug-repaired-"),
+                    "Repaired folder must use permanent sibling naming: " + repairedRoot);
+
+            String repaired = Files.readString(repairedRoot.resolve("demo/MagicDemo.java"));
+            assertTrue(repaired.contains("private static final int AUTO_DEBUG_MAGIC_NUMBER_80 = 80;"), repaired);
+            assertTrue(repaired.contains("return AUTO_DEBUG_MAGIC_NUMBER_80;"), repaired);
+            assertTrue(repaired.contains("private static final long AUTO_DEBUG_MAGIC_NUMBER_90000L = 90000L;"), repaired);
+            assertTrue(repaired.contains("return AUTO_DEBUG_MAGIC_NUMBER_90000L;"), repaired);
+            assertTrue(repaired.contains("AUTO_DEBUG_MAGIC_NUMBER_25") && repaired.contains("AUTO_DEBUG_MAGIC_NUMBER_35"), repaired);
+            assertTrue(repaired.contains("return EXISTING;"), "Should reuse existing constant for 55:\n" + repaired);
+            assertFalse(repaired.contains("AUTO_DEBUG_MAGIC_NUMBER_55"), "Must not duplicate existing constant 55:\n" + repaired);
+        } finally {
+            deleteTempDir(repairedRoot);
+        }
     }
 
     @Test
@@ -387,6 +457,38 @@ class DefaultRepairEngineTest {
             assertEquals("StringComparisonRepairStrategy", report.getAppliedChanges().get(0).strategy());
         } finally {
             deleteTempDir(root2);
+        }
+    }
+
+    @Test
+    @DisplayName("Repairs two distinct string comparisons on the exact same line")
+    void repairsTwoDistinctComparisonsOnSameLine(@TempDir Path projectDir) throws Exception {
+        String originalContent = """
+                package demo;
+                public class SameLineDemo {
+                    public boolean match(String a, String b) {
+                        return a == "X" && b == "Y";
+                    }
+                }
+                """;
+        Path javaFile = projectDir.resolve("demo/SameLineDemo.java");
+        Files.createDirectories(javaFile.getParent());
+        Files.writeString(javaFile, originalContent);
+
+        BugReport report = scanner.scan(projectDir, null);
+        assertEquals(2, report.getTotalIssues(), "Both string comparisons on the same line must be detected");
+
+        RepairEngine.RepairResult result = repairEngine.repair(report, null);
+        Path isolatedRoot = report.getRepairedRoot();
+        try {
+            assertEquals(2, result.applied(), "Both distinct string comparisons on line 4 must be repaired");
+            assertEquals(0, result.skipped());
+            String repaired = Files.readString(isolatedRoot.resolve("demo/SameLineDemo.java"));
+            assertTrue(repaired.contains("\"X\".equals(a)") && repaired.contains("\"Y\".equals(b)"),
+                    "Expected both comparisons repaired. Got:\n" + repaired);
+            assertEquals(originalContent, Files.readString(javaFile));
+        } finally {
+            deleteTempDir(isolatedRoot);
         }
     }
 

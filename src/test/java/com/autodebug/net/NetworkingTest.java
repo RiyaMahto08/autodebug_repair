@@ -1,9 +1,11 @@
 package com.autodebug.net;
 
+import com.autodebug.TestSampleProject;
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.DisplayName;
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.api.io.TempDir;
 
 import java.io.IOException;
 import java.net.InetAddress;
@@ -78,12 +80,12 @@ class NetworkingTest {
 
     @Test
     @DisplayName("Client-Server: Remote SCAN and GET_REPORT over TCP Socket")
-    void testRemoteScanAndReport() throws IOException {
+    void testRemoteScanAndReport(@TempDir Path tempParent) throws IOException {
         try (AutoDebugClient client = new AutoDebugClient("127.0.0.1", dynamicPort)) {
             client.connect();
 
-            // Scan demo_project
-            Path demoPath = Path.of("demo_project").toAbsolutePath();
+            // Scan sample project
+            Path demoPath = TestSampleProject.create(tempParent);
             String scanResponse = client.requestScan(demoPath.toString());
             assertNotNull(scanResponse);
             assertTrue(scanResponse.startsWith("200 SCAN_COMPLETE"), "Expected SCAN_COMPLETE, got: " + scanResponse);
@@ -95,7 +97,7 @@ class NetworkingTest {
 
             String reportResponse = client.requestReport(sessionId);
             assertTrue(reportResponse.startsWith("200 REPORT"), "Expected REPORT, got: " + reportResponse);
-            assertTrue(reportResponse.contains("demo_project"));
+            assertTrue(reportResponse.contains("sample_project"));
 
             // Test GET_SCAN_HISTORY
             String historyResponse = client.getScanHistory();

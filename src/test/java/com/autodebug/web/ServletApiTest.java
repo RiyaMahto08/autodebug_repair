@@ -1,10 +1,12 @@
 package com.autodebug.web;
 
+import com.autodebug.TestSampleProject;
 import com.autodebug.web.servlet.AutoDebugRestServlet;
 import com.fasterxml.jackson.databind.ObjectMapper;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.DisplayName;
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.api.io.TempDir;
 import org.springframework.mock.web.MockHttpServletRequest;
 import org.springframework.mock.web.MockHttpServletResponse;
 import org.springframework.mock.web.MockServletConfig;
@@ -64,11 +66,11 @@ class ServletApiTest {
     }
 
     @Test
-    @DisplayName("Servlet POST /scan: scans demo_project and returns HTTP 201 Created")
-    void testPostScan() throws Exception {
+    @DisplayName("Servlet POST /scan: scans sample project and returns HTTP 201 Created")
+    void testPostScan(@TempDir Path tempParent) throws Exception {
         MockHttpServletRequest req = new MockHttpServletRequest("POST", "/servlet/api/scan");
         req.setPathInfo("/scan");
-        Path demo = Path.of("demo_project").toAbsolutePath();
+        Path demo = TestSampleProject.create(tempParent);
         String jsonBody = "{\"projectPath\": \"" + demo.toString().replace("\\", "\\\\") + "\"}";
         req.setContent(jsonBody.getBytes());
         MockHttpServletResponse resp = new MockHttpServletResponse();
@@ -79,7 +81,7 @@ class ServletApiTest {
         String json = resp.getContentAsString();
         assertTrue(json.contains("\"status\":\"SUCCESS\""));
         assertTrue(json.contains("sessionId"));
-        assertTrue(json.contains("demo_project"));
+        assertTrue(json.contains("sample_project"));
     }
 
     @Test
@@ -97,9 +99,9 @@ class ServletApiTest {
     @Test
     @DisplayName("Servlet: Separate POST /scan -> POST /repair/{id} -> POST /verify/{id} requests persist repair state")
     @SuppressWarnings("unchecked")
-    void testSeparateServletScanRepairVerifyWorkflow() throws Exception {
+    void testSeparateServletScanRepairVerifyWorkflow(@TempDir Path tempParent) throws Exception {
         ObjectMapper mapper = new ObjectMapper();
-        Path demo = Path.of("demo_project").toAbsolutePath().normalize();
+        Path demo = TestSampleProject.create(tempParent);
 
         // 1. Scan
         MockHttpServletRequest scanReq = new MockHttpServletRequest("POST", "/servlet/api/scan");

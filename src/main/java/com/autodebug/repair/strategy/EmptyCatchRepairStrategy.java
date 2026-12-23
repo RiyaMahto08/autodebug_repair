@@ -5,6 +5,7 @@ import com.autodebug.model.RepairChange;
 import com.autodebug.util.JavaParserFactory;
 import com.github.javaparser.ParseResult;
 import com.github.javaparser.ast.CompilationUnit;
+import com.github.javaparser.ast.body.MethodDeclaration;
 import com.github.javaparser.ast.stmt.CatchClause;
 import com.github.javaparser.ast.stmt.EmptyStmt;
 import com.github.javaparser.ast.stmt.Statement;
@@ -17,8 +18,9 @@ import java.util.List;
 import java.util.Optional;
 
 /**
- * Strategy to repair empty {@code catch} blocks by injecting
- * {@code <param>.printStackTrace();} to avoid silent exception swallowing.
+ * Strategy to repair empty {@code catch} blocks by injecting contextual error logging
+ * ({@code System.err.println(...)} plus {@code <param>.printStackTrace();}) so
+ * exceptions are never silently swallowed.
  */
 public class EmptyCatchRepairStrategy implements RepairStrategy {
 
@@ -55,7 +57,6 @@ public class EmptyCatchRepairStrategy implements RepairStrategy {
                     int line = cc.getRange().map(r -> r.begin.line).orElse(-1);
                     return line > 0 && Math.abs(line - targetLine) <= 2;
                 })
-                // Prefer exact line match first, then closest line distance
                 .sorted(Comparator.comparingInt(cc -> {
                     if (targetLine <= 0) return 0;
                     int line = cc.getRange().map(r -> r.begin.line).orElse(Integer.MAX_VALUE);
@@ -75,29 +76,37 @@ public class EmptyCatchRepairStrategy implements RepairStrategy {
             return Optional.empty();
         }
 
-        ParseResult<Statement> parsed = JavaParserFactory.createParser()
+        String methodName = cc.findAncestor(MethodDeclaration.class)
+                .map(MethodDeclaration::getNameAsString)
+                .orElse("block");
+
+        String logStmtCode = "System.err.println(\"Error in " + methodName + ": \" + "
+                + paramName + ".getClass().getSimpleName() + \" - \" + " + paramName + ".getMessage());";
+        ParseResult<Statement> parsedLog = JavaParserFactory.createParser().parseStatement(logStmtCode);
+        ParseResult<Statement> parsedPrint = JavaParserFactory.createParser()
                 .parseStatement(paramName + ".printStackTrace();");
-        if (!parsed.isSuccessful() || parsed.getResult().isEmpty()) {
-            log.warn("Could not parse printStackTrace statement for parameter '{}'", paramName);
+        if (!parsedLog.isSuccessful() || parsedLog.getResult().isEmpty()
+                || !parsedPrint.isSuccessful() || parsedPrint.getResult().isEmpty()) {
+            log.warn("Could not parse exception handling statements for parameter '{}'", paramName);
             return Optional.empty();
         }
 
         String originalSnippet = cc.toString();
-        Statement printStmt = parsed.getResult().get();
         cc.getBody().getStatements().clear();
-        cc.getBody().addStatement(printStmt);
+        cc.getBody().addStatement(parsedLog.getResult().get());
+        cc.getBody().addStatement(parsedPrint.getResult().get());
 
         RepairChange change = new RepairChange(
                 issue.getId(),
                 isolatedFile.toString(),
                 line,
-                "Added " + paramName + ".printStackTrace() to prevent swallowing exception",
+                "Added contextual error logging and " + paramName + ".printStackTrace() in '" + methodName + "'",
                 originalSnippet,
                 cc.toString(),
                 getName()
         );
 
-        log.info("Repaired empty catch at line {}: added {}.printStackTrace()", line, paramName);
+        log.info("Repaired empty catch at line {}: added contextual logging and {}.printStackTrace()", line, paramName);
         return Optional.of(change);
     }
 }

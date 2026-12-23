@@ -30,6 +30,17 @@ public final class BugIssue {
     }
 
     /**
+     * High-level classification separating actual programming defects from
+     * maintainability / code-quality findings.
+     */
+    public enum IssueType {
+        /** Actual or high-confidence runtime/logic/compilation defect. */
+        DEFECT,
+        /** Code-quality, readability, or style finding (e.g. magic numbers). */
+        CODE_QUALITY
+    }
+
+    /**
      * The source of the issue — distinguishes actual compiler errors from
      * heuristic (AST-based) findings so the user can see which are definite.
      */
@@ -132,6 +143,9 @@ public final class BugIssue {
     public Severity   getSeverity()     { return severity; }
     public Category   getCategory()     { return category; }
     public SourceType getSourceType()   { return sourceType; }
+    public IssueType  getIssueType()    {
+        return category == Category.STYLE ? IssueType.CODE_QUALITY : IssueType.DEFECT;
+    }
     public String     getFilePath()     { return filePath; }
     public int        getLineNumber()   { return lineNumber; }
     public String     getDescription()  { return description; }

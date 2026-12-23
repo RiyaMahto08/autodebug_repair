@@ -1,5 +1,7 @@
 package com.autodebug.model;
 
+import com.autodebug.repair.pipeline.RepairPlan;
+
 import java.nio.file.Path;
 import java.time.Instant;
 import java.util.ArrayList;
@@ -23,7 +25,9 @@ public final class BugReport {
     private final List<BugIssue> issues = new ArrayList<>();
     private final List<RepairChange> appliedChanges = new ArrayList<>();
     private final List<RepairVerificationResult> issueVerifications = new ArrayList<>();
+    private final List<RepairPlan> repairPlans = new ArrayList<>();
     private Path repairedRoot = null;
+    private Path backupRoot = null;
     private int filesScanned = 0;
     private long scanDurationMs = 0;
 
@@ -46,7 +50,20 @@ public final class BugReport {
             issueVerifications.addAll(results);
         }
     }
+    public void addRepairPlan(RepairPlan plan) {
+        if (plan != null) {
+            repairPlans.add(plan);
+        }
+    }
+    public void clearRepairPlans() { repairPlans.clear(); }
+    public void setRepairPlans(List<RepairPlan> plans) {
+        repairPlans.clear();
+        if (plans != null) {
+            repairPlans.addAll(plans);
+        }
+    }
     public void setRepairedRoot(Path root) { this.repairedRoot = root; }
+    public void setBackupRoot(Path root) { this.backupRoot = root; }
     public void setFilesScanned(int n)   { this.filesScanned = n; }
     public void setScanDurationMs(long ms) { this.scanDurationMs = ms; }
 
@@ -55,7 +72,9 @@ public final class BugReport {
     public List<BugIssue> getIssues() { return Collections.unmodifiableList(issues); }
     public List<RepairChange> getAppliedChanges() { return Collections.unmodifiableList(appliedChanges); }
     public List<RepairVerificationResult> getIssueVerifications() { return Collections.unmodifiableList(issueVerifications); }
+    public List<RepairPlan> getRepairPlans() { return Collections.unmodifiableList(repairPlans); }
     public Path getRepairedRoot() { return repairedRoot; }
+    public Path getBackupRoot() { return backupRoot; }
 
     public Map<BugIssue.Severity, Long> countBySeverity() {
         return issues.stream()
@@ -114,6 +133,14 @@ public final class BugReport {
 
     public long countRepairSkipped() {
         return issues.stream().filter(i -> "SKIPPED".equals(i.getRepairStatus())).count();
+    }
+
+    public long countDefects() {
+        return issues.stream().filter(i -> i.getIssueType() == BugIssue.IssueType.DEFECT).count();
+    }
+
+    public long countCodeQuality() {
+        return issues.stream().filter(i -> i.getIssueType() == BugIssue.IssueType.CODE_QUALITY).count();
     }
 
     // ── Getters ──────────────────────────────────────────────────────────────

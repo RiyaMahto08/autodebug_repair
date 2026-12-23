@@ -9,6 +9,7 @@ import com.autodebug.verifier.DefaultVerificationEngine;
 import com.autodebug.verifier.VerificationEngine;
 import org.junit.jupiter.api.DisplayName;
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.api.io.TempDir;
 
 import java.nio.file.Files;
 import java.nio.file.Path;
@@ -20,10 +21,9 @@ import static org.junit.jupiter.api.Assertions.*;
 public class DemoWorkflowTest {
 
     @Test
-    @DisplayName("Complete end-to-end demonstration workflow on demo_project")
-    void testDemonstrationWorkflow() throws Exception {
-        Path demoRoot = Path.of("demo_project").toAbsolutePath().normalize();
-        assertTrue(Files.isDirectory(demoRoot), "demo_project directory must exist at " + demoRoot);
+    @DisplayName("Complete end-to-end demonstration workflow on isolated copy")
+    void testDemonstrationWorkflow(@TempDir Path tempParent) throws Exception {
+        Path demoRoot = TestSampleProject.create(tempParent);
 
         // 1. Snapshot original file contents to verify immutability
         Path authServiceOrig = demoRoot.resolve("src/main/java/com/demo/AuthService.java");
@@ -41,7 +41,7 @@ public class DemoWorkflowTest {
         BasicProjectScanner scanner = new BasicProjectScanner();
         BugReport report = scanner.scan(demoRoot, null);
 
-        assertEquals(5, report.getFilesScanned(), "Must scan all 5 Java source files in demo_project");
+        assertEquals(5, report.getFilesScanned(), "Must scan all 5 Java source files in sample project");
         assertTrue(report.getTotalIssues() >= 3, "Must find issues in demo files");
 
         // Verify detected categories
@@ -57,42 +57,53 @@ public class DemoWorkflowTest {
         DefaultRepairEngine repairEngine = new DefaultRepairEngine();
         RepairEngine.RepairResult repairResult = repairEngine.repair(report, null);
 
-        assertTrue(repairResult.succeeded() >= 2, "Should repair string comparison and empty catch");
-        assertTrue(repairResult.failed() >= 1, "Should skip magic numbers / style issue");
+        assertEquals(3, repairResult.applied(), "Should repair the 3 real defects (string comparisons + empty catch)");
+        assertEquals(2, repairResult.skipped(), "Should skip the 2 STYLE magic number findings");
+        assertEquals(0, repairResult.repairFailed(), "No repair should fail");
 
         // 4. Critical check: original files MUST remain completely UNTOUCHED
         assertEquals(authOrigContent, Files.readString(authServiceOrig), "Original AuthService.java must not be changed");
         assertEquals(parserOrigContent, Files.readString(dataParserOrig), "Original DataParser.java must not be changed");
         assertEquals(configOrigContent, Files.readString(serverConfigOrig), "Original ServerConfig.java must not be changed");
 
-        // 5. Verify that repairs were written to the isolated copy
+        // 5. Verify that repairs were written to the permanent sibling copy
         Path isolatedRoot = report.getRepairedRoot();
-        assertNotNull(isolatedRoot);
-        assertNotEquals(demoRoot, isolatedRoot);
+        try {
+            assertNotNull(isolatedRoot);
+            assertNotEquals(demoRoot, isolatedRoot);
 
-        Path repairedAuth = isolatedRoot.resolve("src/main/java/com/demo/AuthService.java");
-        Path repairedParser = isolatedRoot.resolve("src/main/java/com/demo/DataParser.java");
+            Path repairedAuth = isolatedRoot.resolve("src/main/java/com/demo/AuthService.java");
+            Path repairedParser = isolatedRoot.resolve("src/main/java/com/demo/DataParser.java");
+            Path repairedConfig = isolatedRoot.resolve("src/main/java/com/demo/ServerConfig.java");
 
-        String repairedAuthContent = Files.readString(repairedAuth);
-        assertTrue(repairedAuthContent.contains("\"ADMIN\".equals(role)"),
-                "Repaired copy must contain .equals() comparison");
+            String repairedAuthContent = Files.readString(repairedAuth);
+            assertTrue(repairedAuthContent.contains("\"ADMIN\".equals(role)"),
+                    "Repaired copy must contain .equals() comparison");
 
-        String repairedParserContent = Files.readString(repairedParser);
-        assertTrue(repairedParserContent.contains("e.printStackTrace();"),
-                "Repaired copy must contain printStackTrace()");
+            String repairedParserContent = Files.readString(repairedParser);
+            assertTrue(repairedParserContent.contains("e.printStackTrace();"),
+                    "Repaired copy must contain printStackTrace()");
 
-        // 6. Execute Verification Engine on the repaired project
-        DefaultVerificationEngine verifier = new DefaultVerificationEngine();
-        VerificationEngine.VerificationResult verResult = verifier.verify(report);
+            String repairedConfigContent = Files.readString(repairedConfig);
+            assertFalse(repairedConfigContent.contains("AUTO_DEBUG_MAGIC_NUMBER_86400"),
+                    "Default bug repair must NOT auto-extract magic numbers into constants");
 
-        assertTrue(verResult.compilationPassed(), "Repaired project must compile cleanly");
-        assertTrue(verResult.testsPassed(), "Repaired project unit tests must pass (AuthServiceTest + DataParserTest)");
-        assertTrue(verResult.isFullyVerified(), "Project must be fully verified");
+            // 6. Execute Verification Engine on the repaired project
+            DefaultVerificationEngine verifier = new DefaultVerificationEngine();
+            VerificationEngine.VerificationResult verResult = verifier.verify(report);
 
-        // 7. Check issue verification states
-        List<BugIssue> repairedIssues = report.getIssues().stream().filter(BugIssue::isRepaired).toList();
-        for (BugIssue issue : repairedIssues) {
-            assertTrue(issue.isVerified(), "Successfully repaired issues must be marked as verified");
+            assertTrue(verResult.compilationPassed(), "Repaired project must compile cleanly");
+            assertTrue(verResult.testsPassed(), "Repaired project unit tests must pass (AuthServiceTest + DataParserTest)");
+            assertTrue(verResult.isFullyVerified(), "Project must be fully verified");
+
+            // 7. Check issue verification states
+            List<BugIssue> repairedIssues = report.getIssues().stream().filter(BugIssue::isRepaired).toList();
+            assertEquals(3, repairedIssues.size());
+            for (BugIssue issue : repairedIssues) {
+                assertTrue(issue.isVerified(), "Successfully repaired issues must be marked as verified");
+            }
+        } finally {
+            DefaultRepairEngine.deleteRecursivelyQuietly(isolatedRoot);
         }
     }
 }

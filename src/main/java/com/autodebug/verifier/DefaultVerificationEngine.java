@@ -6,7 +6,10 @@ import com.autodebug.model.RepairChange;
 import com.autodebug.model.RepairVerificationResult;
 import com.autodebug.model.VerificationStatus;
 import com.autodebug.repair.DefaultRepairEngine;
+import com.autodebug.util.JavaParserFactory;
 import com.autodebug.util.MavenLocator;
+import com.github.javaparser.ParseResult;
+import com.github.javaparser.ast.CompilationUnit;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 import org.w3c.dom.Document;
@@ -65,9 +68,12 @@ public class DefaultVerificationEngine implements VerificationEngine {
         Path repairedRoot = report.getRepairedRoot() != null
                 ? report.getRepairedRoot().toAbsolutePath().normalize()
                 : null;
+        Path backupRoot = report.getBackupRoot() != null
+                ? report.getBackupRoot().toAbsolutePath().normalize()
+                : null;
 
-        log.info("Verification requested. Original project root: {} | Repaired working copy: {}",
-                originalRoot, repairedRoot);
+        log.info("Verification requested. Original project root: {} | Repaired root: {} | Backup root: {}",
+                originalRoot, repairedRoot, backupRoot);
 
         if (repairedRoot == null) {
             String msg = "Verification failed: no isolated repaired working copy (repairedRoot) is available. "
@@ -76,9 +82,14 @@ public class DefaultVerificationEngine implements VerificationEngine {
             return failAllAndRecord(report, msg, true);
         }
 
-        if (originalRoot != null && repairedRoot.equals(originalRoot)) {
+        boolean isInPlaceWithBackup = originalRoot != null
+                && repairedRoot.equals(originalRoot)
+                && backupRoot != null
+                && Files.isDirectory(backupRoot);
+
+        if (originalRoot != null && repairedRoot.equals(originalRoot) && !isInPlaceWithBackup) {
             String msg = "Verification failed: repairedRoot points to the original project directory ("
-                    + originalRoot + "). Refusing to run verification against original files.";
+                    + originalRoot + ") without a backup copy. Refusing to run verification against unbacked original files.";
             log.error(msg);
             return failAllAndRecord(report, msg, true);
         }
@@ -89,13 +100,17 @@ public class DefaultVerificationEngine implements VerificationEngine {
             return failAllAndRecord(report, msg, true);
         }
 
-        log.info("Starting verification strictly on isolated repaired copy: {}", repairedRoot);
+        // For in-place repairs, compare diffs and baseline against the untouched backup directory
+        Path referenceOriginalRoot = isInPlaceWithBackup ? backupRoot : originalRoot;
+
+        log.info("Starting verification strictly on repaired root: {} (reference baseline: {})",
+                repairedRoot, referenceOriginalRoot);
 
         boolean isMaven = Files.isRegularFile(repairedRoot.resolve("pom.xml"));
         if (isMaven) {
-            return verifyMavenProject(report, originalRoot, repairedRoot);
+            return verifyMavenProject(report, referenceOriginalRoot, repairedRoot);
         } else {
-            return verifyNonMavenProject(report, originalRoot, repairedRoot);
+            return verifyNonMavenProject(report, referenceOriginalRoot, repairedRoot);
         }
     }
 
@@ -268,6 +283,13 @@ public class DefaultVerificationEngine implements VerificationEngine {
             Set<String> preExistingTestFailures) {
 
         String relFile = relativizeNormalized(originalRoot, repairedRoot, issue.getFilePath());
+
+        // 0. Verify repaired file actually exists on disk, changed from original, and parses cleanly
+        RepairVerificationResult integrityFailure = verifyRepairedFileIntegrity(
+                issue, strategy, originalRoot, repairedRoot, relFile);
+        if (integrityFailure != null) {
+            return integrityFailure;
+        }
 
         // 1. Check compilation outcome
         if (!repairedRun.compilationPassed) {
@@ -548,11 +570,18 @@ public class DefaultVerificationEngine implements VerificationEngine {
                             0, 0);
                 }
             } else if (repairedJavac.passed) {
-                // Compiled cleanly, but no automated test runner exists -> UNVERIFIABLE (no test evidence!)
-                rvr = new RepairVerificationResult(issue.getId(), issue.getFilePath(), issue.getLineNumber(),
-                        strategy, "APPLIED", VerificationStatus.UNVERIFIABLE,
-                        "javac compilation passed, but no automated test runner is configured to verify runtime behavior",
-                        0, 0);
+                String relFile = relativizeNormalized(originalRoot, repairedRoot, issue.getFilePath());
+                RepairVerificationResult integrityFailure = verifyRepairedFileIntegrity(
+                        issue, strategy, originalRoot, repairedRoot, relFile);
+                if (integrityFailure != null) {
+                    rvr = integrityFailure;
+                } else {
+                    // Compiled cleanly and source actually changed, but no automated test runner exists -> UNVERIFIABLE
+                    rvr = new RepairVerificationResult(issue.getId(), issue.getFilePath(), issue.getLineNumber(),
+                            strategy, "APPLIED", VerificationStatus.UNVERIFIABLE,
+                            "Source modified & javac compilation passed, but no automated test runner is configured to verify runtime behavior",
+                            0, 0);
+                }
             } else {
                 String relFile = relativizeNormalized(originalRoot, repairedRoot, issue.getFilePath());
                 List<CompileError> inFile = repairedJavac.errors.stream()
@@ -906,6 +935,74 @@ public class DefaultVerificationEngine implements VerificationEngine {
         return map;
     }
 
+    /**
+     * Verifies that an applied repair's target file actually exists in {@code repairedRoot},
+     * differs from the corresponding original file (proving a real source change occurred),
+     * and parses cleanly with JavaParser. Returns {@code null} if all checks pass, or a
+     * {@link VerificationStatus#FAILED} result explaining the failure.
+     */
+    private RepairVerificationResult verifyRepairedFileIntegrity(BugIssue issue,
+                                                                 String strategy,
+                                                                 Path originalRoot,
+                                                                 Path repairedRoot,
+                                                                 String relFile) {
+        if (relFile == null || relFile.isBlank()) {
+            return null;
+        }
+        Path repairedFile = repairedRoot.resolve(relFile).normalize();
+        if (!Files.isRegularFile(repairedFile)) {
+            return new RepairVerificationResult(
+                    issue.getId(), issue.getFilePath(), issue.getLineNumber(),
+                    strategy, "APPLIED", VerificationStatus.FAILED,
+                    "Repaired source file does not exist in repaired copy: " + repairedFile,
+                    0, 0);
+        }
+
+        String repairedContent;
+        try {
+            repairedContent = Files.readString(repairedFile);
+        } catch (IOException e) {
+            return new RepairVerificationResult(
+                    issue.getId(), issue.getFilePath(), issue.getLineNumber(),
+                    strategy, "APPLIED", VerificationStatus.FAILED,
+                    "Could not read repaired source file: " + e.getMessage(),
+                    0, 0);
+        }
+
+        if (originalRoot != null) {
+            Path origFile = originalRoot.resolve(relFile).normalize();
+            if (!Files.isRegularFile(origFile) && relFile.contains(":")) {
+                // Handle absolute issue paths when referenceOriginalRoot is the backup directory
+                origFile = null;
+            }
+            if (origFile != null && Files.isRegularFile(origFile)) {
+                try {
+                    String origContent = Files.readString(origFile);
+                    if (origContent.equals(repairedContent)) {
+                        return new RepairVerificationResult(
+                                issue.getId(), issue.getFilePath(), issue.getLineNumber(),
+                                strategy, "APPLIED", VerificationStatus.FAILED,
+                                "Repaired file is identical to original — no actual source modification occurred",
+                                0, 0);
+                    }
+                } catch (IOException ignored) {
+                    // Proceed to syntax validation if original couldn't be read
+                }
+            }
+        }
+
+        ParseResult<CompilationUnit> parseCheck = JavaParserFactory.createParser().parse(repairedContent);
+        if (!parseCheck.isSuccessful() || parseCheck.getResult().isEmpty()) {
+            return new RepairVerificationResult(
+                    issue.getId(), issue.getFilePath(), issue.getLineNumber(),
+                    strategy, "APPLIED", VerificationStatus.FAILED,
+                    "JavaParser syntax validation failed on repaired file: " + parseCheck.getProblems(),
+                    0, 0);
+        }
+
+        return null;
+    }
+
     private static String resolveStrategy(BugIssue issue, RepairChange change) {
         if (issue.getRepairStrategy() != null && !issue.getRepairStrategy().isBlank()) {
             return issue.getRepairStrategy();
@@ -1000,11 +1097,11 @@ public class DefaultVerificationEngine implements VerificationEngine {
         if (filePath == null) return "";
         try {
             Path p = Path.of(filePath).toAbsolutePath().normalize();
-            if (originalRoot != null && p.startsWith(originalRoot)) {
-                return originalRoot.relativize(p).toString().replace('\\', '/');
-            }
             if (repairedRoot != null && p.startsWith(repairedRoot)) {
                 return repairedRoot.relativize(p).toString().replace('\\', '/');
+            }
+            if (originalRoot != null && p.startsWith(originalRoot)) {
+                return originalRoot.relativize(p).toString().replace('\\', '/');
             }
         } catch (Exception ignored) {
         }

@@ -4,7 +4,15 @@ import com.autodebug.model.BugIssue;
 import com.autodebug.model.BugReport;
 import com.autodebug.model.RepairChange;
 import com.autodebug.model.VerificationStatus;
+import com.autodebug.repair.ai.AIRepairProvider;
+import com.autodebug.repair.ai.OpenAIRepairProvider;
+import com.autodebug.repair.pipeline.RepairContext;
+import com.autodebug.repair.pipeline.RepairContextAnalyzer;
+import com.autodebug.repair.pipeline.RepairPlan;
+import com.autodebug.repair.strategy.ArrayIndexOutOfBoundsRepairStrategy;
+import com.autodebug.repair.strategy.DivisionByZeroRepairStrategy;
 import com.autodebug.repair.strategy.EmptyCatchRepairStrategy;
+import com.autodebug.repair.strategy.NullPointerRepairStrategy;
 import com.autodebug.repair.strategy.RepairStrategy;
 import com.autodebug.repair.strategy.ResourceLeakRepairStrategy;
 import com.autodebug.repair.strategy.StringComparisonRepairStrategy;
@@ -18,21 +26,31 @@ import java.io.IOException;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.*;
 import java.nio.file.attribute.BasicFileAttributes;
+import java.time.LocalDateTime;
+import java.time.format.DateTimeFormatter;
 import java.util.*;
 
 /**
- * Concrete automated repair engine using the Strategy pattern.
+ * Context-aware automated repair engine using the pipeline:
+ * {@code Static Analysis -> Context Analysis -> Root Cause Identification ->
+ * Repair Plan Generation -> Code Transformation -> Syntax Validation -> Persistence}.
  *
- * <p>Safety guarantees:
+ * <p>Default bug-repair mode registers 6 context-aware <strong>defect</strong> strategies:
  * <ul>
- *   <li>The user's original source code is NEVER modified.</li>
- *   <li>All repairs are applied strictly inside an isolated working copy directory.</li>
- *   <li>Every edit is syntax-validated before writing and rolled back individually on failure.</li>
- *   <li>Files are written atomically (temp file + replace move) and repairs are only marked
- *       applied after the file write succeeds.</li>
- *   <li>Duplicate or conflicting repairs on the same file/line/category are suppressed.</li>
- *   <li>Every modification is recorded as a {@link RepairChange} linked by {@link BugIssue} UUID.</li>
+ *   <li>{@link NullPointerRepairStrategy}</li>
+ *   <li>{@link ArrayIndexOutOfBoundsRepairStrategy}</li>
+ *   <li>{@link DivisionByZeroRepairStrategy}</li>
+ *   <li>{@link StringComparisonRepairStrategy}</li>
+ *   <li>{@link EmptyCatchRepairStrategy}</li>
+ *   <li>{@link ResourceLeakRepairStrategy}</li>
  * </ul>
+ * Code-quality findings (such as magic numbers) are NOT automatically extracted during
+ * bug repair; callers that explicitly request style refactoring may pass
+ * {@code MagicNumberRepairStrategy} via {@link #DefaultRepairEngine(List)}.
+ *
+ * <p>Supports an optional real {@link AIRepairProvider} (configured via environment
+ * variables, never simulated). When AI credentials are absent, falls back transparently
+ * to the deterministic rule-based strategies.
  */
 public class DefaultRepairEngine implements RepairEngine {
 
@@ -48,34 +66,238 @@ public class DefaultRepairEngine implements RepairEngine {
     );
 
     private final List<RepairStrategy> strategies;
+    private final AIRepairProvider aiRepairProvider;
 
     public DefaultRepairEngine() {
         this(List.of(
+                new NullPointerRepairStrategy(),
+                new ArrayIndexOutOfBoundsRepairStrategy(),
+                new DivisionByZeroRepairStrategy(),
                 new StringComparisonRepairStrategy(),
                 new EmptyCatchRepairStrategy(),
                 new ResourceLeakRepairStrategy()
-        ));
+        ), new OpenAIRepairProvider());
     }
 
     public DefaultRepairEngine(List<RepairStrategy> strategies) {
+        this(strategies, new OpenAIRepairProvider());
+    }
+
+    public DefaultRepairEngine(List<RepairStrategy> strategies, AIRepairProvider aiRepairProvider) {
         this.strategies = new ArrayList<>(strategies);
+        this.aiRepairProvider = aiRepairProvider != null ? aiRepairProvider : new OpenAIRepairProvider();
+        log.info("DefaultRepairEngine initialized with {} defect repair strateg(ies): {} | AI provider: {} (available={})",
+                this.strategies.size(),
+                this.strategies.stream().map(RepairStrategy::getName).toList(),
+                this.aiRepairProvider.getProviderName(),
+                this.aiRepairProvider.isAvailable());
+    }
+
+    /** Returns the configured AI repair provider (may report {@code isAvailable() == false}). */
+    public AIRepairProvider getAiRepairProvider() {
+        return aiRepairProvider;
+    }
+
+    /**
+     * Runs the context-analysis and repair-plan generation pipeline WITHOUT modifying any
+     * project files. Stores the generated plans on {@link BugReport#setRepairPlans(List)}
+     * so users can review original code, root cause, proposed solution, explanation, and
+     * repaired code before applying them.
+     */
+    public List<RepairPlan> generateRepairPlans(BugReport report, boolean useAi) {
+        List<RepairPlan> plans = new ArrayList<>();
+        if (report == null || report.getProjectRoot() == null) {
+            return plans;
+        }
+
+        Path projectRoot = report.getProjectRoot().toAbsolutePath().normalize();
+        String aiUnavailableNote = (useAi && !aiRepairProvider.isAvailable())
+                ? aiRepairProvider.getUnavailableReason()
+                : null;
+
+        Map<String, List<BugIssue>> issuesByFile = new LinkedHashMap<>();
+        for (BugIssue issue : report.getIssues()) {
+            issuesByFile.computeIfAbsent(issue.getFilePath(), k -> new ArrayList<>()).add(issue);
+        }
+
+        for (Map.Entry<String, List<BugIssue>> entry : issuesByFile.entrySet()) {
+            String filePathStr = entry.getKey();
+            Path filePath = resolveIsolatedPath(projectRoot, projectRoot, filePathStr);
+            String source = null;
+            CompilationUnit cu = null;
+
+            if (filePath != null && Files.isRegularFile(filePath)) {
+                try {
+                    source = Files.readString(filePath, StandardCharsets.UTF_8);
+                    ParseResult<CompilationUnit> pr = JavaParserFactory.createParser().parse(source);
+                    if (pr.isSuccessful() && pr.getResult().isPresent()) {
+                        cu = pr.getResult().get();
+                    }
+                } catch (Exception e) {
+                    log.warn("Could not read/parse '{}' for repair planning: {}", filePath, e.getMessage());
+                }
+            }
+
+            for (BugIssue issue : entry.getValue()) {
+                RepairContext ctx = RepairContextAnalyzer.analyze(cu, source != null ? source : "", issue, filePathStr);
+
+                // 1. Optional real AI-powered repair (never fabricated)
+                if (useAi && aiRepairProvider.isAvailable() && cu != null && source != null) {
+                    Optional<RepairPlan> aiPlan = aiRepairProvider.proposeRepair(ctx);
+                    if (aiPlan.isPresent()) {
+                        plans.add(aiPlan.get());
+                        continue;
+                    }
+                }
+
+                // 2. Deterministic context-aware rule-based repair plan preview
+                RepairStrategy strategy = findStrategy(issue);
+                if (strategy != null && cu != null && filePath != null) {
+                    CompilationUnit previewCu = cu.clone();
+                    try {
+                        Optional<RepairChange> previewChange = strategy.applyRepair(previewCu, issue, filePath);
+                        if (previewChange.isPresent()) {
+                            String candidateSource = previewCu.toString();
+                            ParseResult<CompilationUnit> validation = JavaParserFactory.createParser().parse(candidateSource);
+                            if (validation.isSuccessful() && validation.getResult().isPresent()) {
+                                RepairChange ch = previewChange.get();
+                                String explanation = buildRuleBasedExplanation(strategy, ctx);
+                                if (aiUnavailableNote != null) {
+                                    explanation = explanation + "\n\n[Fallback Notice] " + aiUnavailableNote;
+                                } else if (useAi && aiRepairProvider.isAvailable()) {
+                                    explanation = explanation
+                                            + "\n\n[Fallback Notice] AI provider did not return a valid syntax-checked patch; "
+                                            + "using deterministic rule-based strategy.";
+                                }
+                                plans.add(new RepairPlan(
+                                        issue.getId(),
+                                        filePathStr,
+                                        ch.lineNumber() > 0 ? ch.lineNumber() : issue.getLineNumber(),
+                                        issue.getIssueType(),
+                                        issue.getCategory(),
+                                        strategy.getName(),
+                                        issue.getDescription(),
+                                        ctx.rootCause(),
+                                        ch.description(),
+                                        ch.originalSnippet(),
+                                        ch.repairedSnippet(),
+                                        explanation,
+                                        true,
+                                        false,
+                                        true,
+                                        candidateSource
+                                ));
+                                continue;
+                            }
+                        }
+                    } catch (Exception ex) {
+                        log.warn("Preview strategy {} threw on issue {}: {}",
+                                strategy.getName(), issue.getId(), ex.getMessage());
+                    }
+                }
+
+                // 3. Not safely auto-repairable (explain honestly why)
+                String skipReason;
+                if (issue.getIssueType() == BugIssue.IssueType.CODE_QUALITY && strategy == null) {
+                    skipReason = "Classified as a CODE_QUALITY finding rather than a runtime defect. "
+                            + "Automatic constant extraction is intentionally disabled to avoid unnecessary refactoring.";
+                } else if (strategy == null) {
+                    skipReason = "No safe deterministic repair strategy is available for " + issue.getCategory() + ".";
+                } else {
+                    skipReason = "Strategy " + strategy.getName()
+                            + " declined to modify this code because the pattern cannot be transformed safely without risking regressions.";
+                }
+                if (aiUnavailableNote != null) {
+                    skipReason = skipReason + "\n\n[AI Status] " + aiUnavailableNote;
+                }
+
+                plans.add(new RepairPlan(
+                        issue.getId(),
+                        filePathStr,
+                        issue.getLineNumber(),
+                        issue.getIssueType(),
+                        issue.getCategory(),
+                        strategy != null ? strategy.getName() : "NONE",
+                        issue.getDescription(),
+                        ctx.rootCause(),
+                        "Manual review recommended (no speculative edit generated).",
+                        ctx.originalCode(),
+                        "(no automatic modification)",
+                        skipReason,
+                        false,
+                        false,
+                        false,
+                        null
+                ));
+            }
+        }
+
+        report.setRepairPlans(plans);
+        return plans;
     }
 
     @Override
     public RepairResult repair(BugReport report, RepairProgressListener listener) {
+        return repairInternal(report, listener, false, false, null);
+    }
+
+    /**
+     * Repairs the uploaded original project files directly in place AFTER first
+     * creating a timestamped backup sibling folder ({@code <project>-autodebug-backup-<timestamp>/}).
+     */
+    public RepairResult repairInPlace(BugReport report, RepairProgressListener listener) {
+        return repairInternal(report, listener, true, false, null);
+    }
+
+    /**
+     * Executes repair with optional AI-provider preference (falls back transparently to
+     * deterministic context-aware strategies when credentials are absent).
+     */
+    public RepairResult repair(BugReport report, RepairProgressListener listener, boolean inPlace, boolean useAi) {
+        return repairInternal(report, listener, inPlace, useAi, null);
+    }
+
+    /**
+     * Applies only the user-approved {@link RepairPlan}s to an isolated copy (or in-place with backup).
+     */
+    public RepairResult applyRepairPlans(BugReport report,
+                                         List<RepairPlan> approvedPlans,
+                                         boolean inPlace,
+                                         RepairProgressListener listener) {
+        Map<String, RepairPlan> planByIssue = new LinkedHashMap<>();
+        if (approvedPlans != null) {
+            for (RepairPlan p : approvedPlans) {
+                if (p != null && p.issueId() != null) {
+                    planByIssue.put(p.issueId(), p);
+                }
+            }
+        }
+        return repairInternal(report, listener, inPlace, false, planByIssue);
+    }
+
+    private RepairResult repairInternal(BugReport report,
+                                        RepairProgressListener listener,
+                                        boolean inPlace,
+                                        boolean useAi,
+                                        Map<String, RepairPlan> explicitPlans) {
         if (report == null || report.getProjectRoot() == null) {
             log.warn("Repair called with null report or project root");
             return new RepairResult(0, 0, 0, 0, 0, 0);
         }
 
         Path originalRoot = report.getProjectRoot().toAbsolutePath().normalize();
-        log.info("Starting repair for original project: {} (JavaParser language level: {})",
-                originalRoot, JavaParserFactory.LANGUAGE_LEVEL);
+        log.info("Starting {} repair for project: {} (useAi={}, aiAvailable={}, JavaParser language level: {})",
+                inPlace ? "IN-PLACE (with backup)" : "ISOLATED",
+                originalRoot, useAi, aiRepairProvider.isAvailable(), JavaParserFactory.LANGUAGE_LEVEL);
 
         // Clear any prior run state so re-repairs never produce duplicate RepairChange records
         report.setRepairedRoot(null);
+        report.setBackupRoot(null);
         report.clearAppliedChanges();
         report.clearIssueVerifications();
+        if (explicitPlans == null) {
+            report.clearRepairPlans();
+        }
         for (BugIssue issue : report.getIssues()) {
             issue.setRepaired(false);
             issue.setVerified(false);
@@ -85,35 +307,46 @@ public class DefaultRepairEngine implements RepairEngine {
             issue.setRepairStatus(null);
         }
 
-        Path isolatedRoot;
-        try {
-            isolatedRoot = createIsolatedWorkingCopy(originalRoot);
-            report.setRepairedRoot(isolatedRoot);
-            log.info("Created isolated working copy at: {} (original preserved at: {})",
-                    isolatedRoot, originalRoot);
-        } catch (IOException e) {
-            log.error("Failed to create isolated working copy from '{}' — aborting repairs: {}",
-                    originalRoot, e.getMessage(), e);
-            int total = report.getTotalIssues();
-            for (BugIssue issue : report.getIssues()) {
-                issue.setRepairStatus("FAILED");
-                issue.setRepairStrategy("NONE");
-                issue.setVerificationStatus(VerificationStatus.FAILED);
-                issue.setVerificationReason("Failed to create isolated working copy: " + e.getMessage());
-                if (listener != null) listener.onRepairAttempt(issue, false);
+        Path targetRoot;
+        if (inPlace) {
+            try {
+                Path backupRoot = createBackupCopy(originalRoot);
+                report.setBackupRoot(backupRoot);
+                targetRoot = originalRoot;
+                report.setRepairedRoot(originalRoot);
+                log.info("Created backup at '{}' before repairing original files directly in '{}'",
+                        backupRoot, originalRoot);
+            } catch (IOException e) {
+                log.error("Failed to create backup copy from '{}' — aborting in-place repair: {}",
+                        originalRoot, e.getMessage(), e);
+                return failAllIssues(report, listener, "Failed to create safety backup before in-place repair: " + e.getMessage());
             }
-            return new RepairResult(total, 0, total, 0, total, 0);
+        } else {
+            try {
+                targetRoot = createPermanentRepairedCopy(originalRoot);
+                report.setRepairedRoot(targetRoot);
+                log.info("Created permanent repaired project copy at: {} (original preserved at: {})",
+                        targetRoot, originalRoot);
+            } catch (IOException e) {
+                log.error("Failed to create isolated working copy from '{}' — aborting repairs: {}",
+                        originalRoot, e.getMessage(), e);
+                return failAllIssues(report, listener, "Failed to create isolated working copy: " + e.getMessage());
+            }
         }
+
+        final Path isolatedRoot = targetRoot;
+        String aiUnavailableNote = (useAi && !aiRepairProvider.isAvailable())
+                ? aiRepairProvider.getUnavailableReason()
+                : null;
 
         int attempted = 0;
         int applied = 0;
         int repairFailed = 0;
         int skipped = 0;
 
-        // Track already-repaired signatures to prevent duplicate/conflicting edits
         Set<String> appliedSignatures = new HashSet<>();
+        List<RepairPlan> recordedPlans = new ArrayList<>();
 
-        // Group issues by normalized file path
         Map<String, List<BugIssue>> issuesByFile = new LinkedHashMap<>();
         for (BugIssue issue : report.getIssues()) {
             issuesByFile.computeIfAbsent(issue.getFilePath(), k -> new ArrayList<>()).add(issue);
@@ -143,7 +376,6 @@ public class DefaultRepairEngine implements RepairEngine {
                 continue;
             }
 
-            // Read original isolated file bytes/text for rollback protection
             String originalFileContent;
             try {
                 originalFileContent = Files.readString(isolatedFile, StandardCharsets.UTF_8);
@@ -187,10 +419,11 @@ public class DefaultRepairEngine implements RepairEngine {
                 continue;
             }
 
-            // Apply inline strategies first, structural strategies (like try-with-resources) last,
-            // and process higher line numbers before lower ones so ranges stay valid.
+            // Apply inline strategies first (StringComparison, EmptyCatch), structural/wrapping
+            // strategies last (NullPointer, ArrayIndexOutOfBounds, DivisionByZero, ResourceLeak),
+            // and higher line numbers before lower ones so ranges stay accurate.
             issues.sort(Comparator
-                    .comparingInt((BugIssue i) -> isStructuralCategory(i.getCategory()) ? 1 : 0)
+                    .comparingInt((BugIssue i) -> isStructuralCategory(i) ? 1 : 0)
                     .thenComparingInt(i -> -i.getLineNumber()));
 
             List<PendingRepair> pendingRepairs = new ArrayList<>();
@@ -198,53 +431,139 @@ public class DefaultRepairEngine implements RepairEngine {
 
             for (BugIssue issue : issues) {
                 attempted++;
-                RepairStrategy matchedStrategy = findStrategy(issue);
+                RepairContext ctx = RepairContextAnalyzer.analyze(cu, cu.toString(), issue, origFilePathStr);
 
-                log.info("Repair attempt {}/{} for issue {} [{} @ {}:{}] using strategy: {}",
-                        attempted, report.getTotalIssues(), issue.getId(), issue.getCategory(),
-                        origFilePathStr, issue.getLineNumber(),
+                // If explicit user-reviewed plans were supplied, respect approval state strictly
+                RepairPlan explicitPlan = explicitPlans != null ? explicitPlans.get(issue.getId()) : null;
+                if (explicitPlans != null && (explicitPlan == null || !explicitPlan.applicable() || !explicitPlan.approved())) {
+                    skipped++;
+                    String reason = explicitPlan == null
+                            ? "Skipped (no approved repair plan selected)"
+                            : (!explicitPlan.applicable()
+                                ? explicitPlan.explanation()
+                                : "Skipped by user during repair plan review");
+                    markIssueOutcome(issue, explicitPlan != null ? explicitPlan.strategyName() : "NONE",
+                            "SKIPPED", VerificationStatus.UNVERIFIABLE, reason);
+                    if (explicitPlan != null) recordedPlans.add(explicitPlan);
+                    if (listener != null) listener.onRepairAttempt(issue, false);
+                    continue;
+                }
+
+                // Option A: Real AI-generated plan (from explicit review or live call)
+                Optional<RepairPlan> aiPlanOpt = Optional.empty();
+                if (explicitPlan != null && explicitPlan.aiPowered() && explicitPlan.fullCandidateFileSource() != null) {
+                    aiPlanOpt = Optional.of(explicitPlan);
+                } else if (explicitPlans == null && useAi && aiRepairProvider.isAvailable()) {
+                    aiPlanOpt = aiRepairProvider.proposeRepair(ctx);
+                }
+
+                if (aiPlanOpt.isPresent()) {
+                    RepairPlan aiPlan = aiPlanOpt.get();
+                    String signature = buildRepairSignature(isolatedFile, issue, aiPlan.strategyName());
+                    if (appliedSignatures.contains(signature)) {
+                        skipped++;
+                        markIssueOutcome(issue, aiPlan.strategyName(), "SKIPPED", VerificationStatus.UNVERIFIABLE,
+                                "Skipped duplicate/conflicting AI repair targeting the same code location");
+                        if (listener != null) listener.onRepairAttempt(issue, false);
+                        continue;
+                    }
+                    CompilationUnit snapshot = cu.clone();
+                    try {
+                        ParseResult<CompilationUnit> validation = JavaParserFactory.createParser()
+                                .parse(aiPlan.fullCandidateFileSource());
+                        if (!validation.isSuccessful() || validation.getResult().isEmpty()) {
+                            cu = snapshot;
+                            repairFailed++;
+                            markIssueOutcome(issue, aiPlan.strategyName(), "FAILED", VerificationStatus.FAILED,
+                                    "AI repair rolled back: syntax validation failed (" + validation.getProblems() + ")");
+                            if (listener != null) listener.onRepairAttempt(issue, false);
+                            continue;
+                        }
+                        cu = validation.getResult().get();
+                        RepairChange aiChange = new RepairChange(
+                                issue.getId(),
+                                isolatedFile.toString(),
+                                aiPlan.lineNumber(),
+                                aiPlan.proposedSolution(),
+                                aiPlan.originalCode(),
+                                aiPlan.repairedCode(),
+                                aiPlan.strategyName()
+                        );
+                        pendingRepairs.add(new PendingRepair(issue, aiChange, signature));
+                        recordedPlans.add(aiPlan);
+                        appliedSignatures.add(signature);
+                        fileModified = true;
+                        continue;
+                    } catch (Exception ex) {
+                        cu = snapshot;
+                        repairFailed++;
+                        markIssueOutcome(issue, aiPlan.strategyName(), "FAILED", VerificationStatus.FAILED,
+                                "Failed to apply AI repair: " + ex.getMessage());
+                        if (listener != null) listener.onRepairAttempt(issue, false);
+                        continue;
+                    }
+                }
+
+                // Option B: Deterministic context-aware rule-based repair strategy
+                RepairStrategy matchedStrategy = findStrategy(issue);
+                log.info("Repair attempt {}/{} for issue {} [{} / {} @ {}:{}] using strategy: {}",
+                        attempted, report.getTotalIssues(), issue.getId(), issue.getIssueType(),
+                        issue.getCategory(), origFilePathStr, issue.getLineNumber(),
                         matchedStrategy != null ? matchedStrategy.getName() : "NONE");
 
                 if (matchedStrategy == null) {
                     skipped++;
-                    markIssueOutcome(issue, "NONE", "SKIPPED", VerificationStatus.UNVERIFIABLE,
-                            "No safe automated repair strategy for " + issue.getCategory()
-                                    + " (" + summarizeReason(issue.getDescription()) + ")");
-                    log.info("Issue {} (Category: {}) has no safe automated repair strategy — skipping",
-                            issue.getId(), issue.getCategory());
+                    String skipReason = issue.getIssueType() == BugIssue.IssueType.CODE_QUALITY
+                            ? "Code-quality finding (not a runtime defect); automatic extraction disabled."
+                            : "No safe automated repair strategy for " + issue.getCategory()
+                                    + " (" + summarizeReason(issue.getDescription()) + ")";
+                    if (aiUnavailableNote != null) {
+                        skipReason += " | " + aiUnavailableNote;
+                    }
+                    markIssueOutcome(issue, "NONE", "SKIPPED", VerificationStatus.UNVERIFIABLE, skipReason);
+                    recordedPlans.add(new RepairPlan(
+                            issue.getId(), origFilePathStr, issue.getLineNumber(),
+                            issue.getIssueType(), issue.getCategory(), "NONE",
+                            issue.getDescription(), ctx.rootCause(),
+                            "Manual review recommended (no speculative edit generated).",
+                            ctx.originalCode(), "(no automatic modification)",
+                            skipReason, false, false, false, null
+                    ));
                     if (listener != null) listener.onRepairAttempt(issue, false);
                     continue;
                 }
 
-                // Prevent duplicate/conflicting repairs targeting the exact same location & strategy
-                String signature = buildRepairSignature(isolatedFile, issue, matchedStrategy);
+                String signature = buildRepairSignature(isolatedFile, issue, matchedStrategy.getName());
                 if (appliedSignatures.contains(signature)) {
                     skipped++;
                     markIssueOutcome(issue, matchedStrategy.getName(), "SKIPPED", VerificationStatus.UNVERIFIABLE,
                             "Skipped duplicate/conflicting repair targeting the same code location");
-                    log.info("Skipping duplicate/conflicting repair for issue {} ({})", issue.getId(), signature);
                     if (listener != null) listener.onRepairAttempt(issue, false);
                     continue;
                 }
 
-                // Snapshot AST so a failing or syntactically invalid edit can be rolled back cleanly
                 CompilationUnit snapshot = cu.clone();
                 try {
                     Optional<RepairChange> changeOpt = matchedStrategy.applyRepair(cu, issue, isolatedFile);
                     if (changeOpt.isEmpty()) {
                         cu = snapshot;
                         skipped++;
-                        markIssueOutcome(issue, matchedStrategy.getName(), "SKIPPED", VerificationStatus.UNVERIFIABLE,
-                                "Strategy " + matchedStrategy.getName()
-                                        + " safely skipped (pattern not safely transformable at line "
-                                        + issue.getLineNumber() + ")");
-                        log.info("Strategy {} safely skipped issue {} at {}:{}",
-                                matchedStrategy.getName(), issue.getId(), origFilePathStr, issue.getLineNumber());
+                        String skipReason = "Strategy " + matchedStrategy.getName()
+                                + " safely skipped (pattern not safely transformable at line "
+                                + issue.getLineNumber() + ")";
+                        markIssueOutcome(issue, matchedStrategy.getName(), "SKIPPED", VerificationStatus.UNVERIFIABLE, skipReason);
+                        recordedPlans.add(new RepairPlan(
+                                issue.getId(), origFilePathStr, issue.getLineNumber(),
+                                issue.getIssueType(), issue.getCategory(), matchedStrategy.getName(),
+                                issue.getDescription(), ctx.rootCause(),
+                                "Skipped safely — manual review recommended.",
+                                ctx.originalCode(), "(no automatic modification)",
+                                skipReason, false, false, false, null
+                        ));
                         if (listener != null) listener.onRepairAttempt(issue, false);
                         continue;
                     }
 
-                    // Validate that the modified AST still parses cleanly with JavaParser
                     String candidateSource = cu.toString();
                     ParseResult<CompilationUnit> validation = JavaParserFactory.createParser().parse(candidateSource);
                     if (!validation.isSuccessful() || validation.getResult().isEmpty()) {
@@ -266,6 +585,19 @@ public class DefaultRepairEngine implements RepairEngine {
                                     matchedStrategy.getName())
                             : rawChange;
 
+                    String explanation = buildRuleBasedExplanation(matchedStrategy, ctx);
+                    if (aiUnavailableNote != null) {
+                        explanation = explanation + "\n\n[Fallback Notice] " + aiUnavailableNote;
+                    }
+
+                    recordedPlans.add(new RepairPlan(
+                            issue.getId(), origFilePathStr, change.lineNumber(),
+                            issue.getIssueType(), issue.getCategory(), matchedStrategy.getName(),
+                            issue.getDescription(), ctx.rootCause(),
+                            change.description(), change.originalSnippet(), change.repairedSnippet(),
+                            explanation, true, false, true, candidateSource
+                    ));
+
                     pendingRepairs.add(new PendingRepair(issue, change, signature));
                     appliedSignatures.add(signature);
                     fileModified = true;
@@ -283,7 +615,6 @@ public class DefaultRepairEngine implements RepairEngine {
                 }
             }
 
-            // Persist all staged edits for this file atomically before marking any repair as applied
             if (fileModified && !pendingRepairs.isEmpty()) {
                 try {
                     writeFileAtomically(isolatedFile, cu.toString());
@@ -294,13 +625,13 @@ public class DefaultRepairEngine implements RepairEngine {
                         applied++;
                         markIssueOutcome(pr.issue(), pr.change().strategy(), "APPLIED",
                                 VerificationStatus.UNVERIFIABLE,
-                                "Repair applied to isolated copy; awaiting verification");
+                                "Repair applied to " + (inPlace ? "original project (backed up)" : "isolated copy")
+                                        + "; awaiting verification");
                         if (listener != null) listener.onRepairAttempt(pr.issue(), true);
                     }
                 } catch (IOException e) {
                     log.error("Failed to write repaired file {} — rolling back {} staged repair(s): {}",
                             isolatedFile, pendingRepairs.size(), e.getMessage(), e);
-                    // Ensure isolated copy file remains at original valid content
                     try {
                         writeFileAtomically(isolatedFile, originalFileContent);
                     } catch (IOException restoreEx) {
@@ -318,10 +649,63 @@ public class DefaultRepairEngine implements RepairEngine {
             }
         }
 
+        if (explicitPlans == null) {
+            report.setRepairPlans(recordedPlans);
+        }
+
         int totalNotApplied = repairFailed + skipped;
         RepairResult result = new RepairResult(attempted, applied, totalNotApplied, applied, repairFailed, skipped);
-        log.info("Repair complete. {}", result.summary());
+        if (applied == 0 && skipped > 0 && repairFailed == 0) {
+            log.warn("Repair complete with 0 edits applied: all {} issue(s) were skipped. Supported strategies: {}",
+                    skipped, strategies.stream().map(RepairStrategy::getName).toList());
+        } else {
+            log.info("Repair complete. {}", result.summary());
+        }
         return result;
+    }
+
+    private RepairResult failAllIssues(BugReport report, RepairProgressListener listener, String message) {
+        int total = report.getTotalIssues();
+        for (BugIssue issue : report.getIssues()) {
+            issue.setRepairStatus("FAILED");
+            issue.setRepairStrategy("NONE");
+            issue.setVerificationStatus(VerificationStatus.FAILED);
+            issue.setVerificationReason(message);
+            if (listener != null) listener.onRepairAttempt(issue, false);
+        }
+        return new RepairResult(total, 0, total, 0, total, 0);
+    }
+
+    private static String buildRuleBasedExplanation(RepairStrategy strategy, RepairContext ctx) {
+        String name = strategy.getName();
+        if ("NullPointerRepairStrategy".equals(name)) {
+            return "Wrapped the dereference of '" + ctx.responsibleSymbol() + "' inside an explicit "
+                    + "null check (`if (" + ctx.responsibleSymbol() + " != null)`) with a clear fallback message "
+                    + "in the `else` branch. Original null initialization is preserved so business semantics are not altered blindly.";
+        }
+        if ("ArrayIndexOutOfBoundsRepairStrategy".equals(name)) {
+            return "Preserved the original array contents and guarded the access with a runtime bounds check "
+                    + "(`index >= 0 && index < array.length`) or fixed an off-by-one loop condition (`<=` to `<`). "
+                    + "No missing array elements were invented and the index was not silently changed.";
+        }
+        if ("DivisionByZeroRepairStrategy".equals(name)) {
+            return "Guarded the division and its dependent local-variable uses inside an explicit `if (divisor != 0)` "
+                    + "check with a clear diagnostic message when the divisor is 0. No fake divisor or result was fabricated.";
+        }
+        if ("StringComparisonRepairStrategy".equals(name)) {
+            return "Replaced reference equality (`==` / `!=`) with null-safe content comparison using `.equals(...)` "
+                    + "so strings with identical characters compare equal regardless of object identity.";
+        }
+        if ("EmptyCatchRepairStrategy".equals(name)) {
+            return "Added contextual error logging (`System.err.println(...)`) plus `printStackTrace()` inside "
+                    + "the catch block for '" + ctx.responsibleSymbol() + "' so runtime exceptions are no longer silently swallowed.";
+        }
+        if ("ResourceLeakRepairStrategy".equals(name)) {
+            return "Converted the closeable resource '" + ctx.responsibleSymbol() + "' to a try-with-resources "
+                    + "block so the JVM guarantees deterministic cleanup even if an exception is thrown.";
+        }
+        return "Applied deterministic rule-based repair using " + name
+                + " and validated resulting syntax with JavaParser.";
     }
 
     /** Returns the list of registered repair strategies. */
@@ -331,18 +715,56 @@ public class DefaultRepairEngine implements RepairEngine {
 
     // ── Public reusable isolated-copy helpers ─────────────────────────────────
 
-    /**
-     * Copies the original project directory tree to a new temporary isolated folder,
-     * skipping generated/runtime directories and embedded H2 database files while
-     * preserving {@code pom.xml}, {@code src/}, configuration files, and resources.
-     */
+    private static final DateTimeFormatter REPAIRED_DIR_TS =
+            DateTimeFormatter.ofPattern("yyyyMMdd-HHmmss");
+
+    public static Path createPermanentRepairedCopy(Path sourceRoot) throws IOException {
+        return createTimestampedSiblingCopy(sourceRoot, "-autodebug-repaired-");
+    }
+
+    public static Path createBackupCopy(Path sourceRoot) throws IOException {
+        return createTimestampedSiblingCopy(sourceRoot, "-autodebug-backup-");
+    }
+
+    private static Path createTimestampedSiblingCopy(Path sourceRoot, String suffix) throws IOException {
+        Path normalizedSource = sourceRoot.toAbsolutePath().normalize();
+        String projectName = normalizedSource.getFileName() != null
+                ? normalizedSource.getFileName().toString()
+                : "project";
+        String timestamp = REPAIRED_DIR_TS.format(LocalDateTime.now());
+        Path parent = normalizedSource.getParent();
+
+        Path targetDir;
+        try {
+            if (parent == null || !Files.isDirectory(parent)) {
+                throw new IOException("No writable parent directory for " + normalizedSource);
+            }
+            targetDir = parent.resolve(projectName + suffix + timestamp);
+            int counter = 1;
+            while (Files.exists(targetDir)) {
+                targetDir = parent.resolve(projectName + suffix + timestamp + "-" + counter++);
+            }
+            Files.createDirectories(targetDir);
+        } catch (IOException parentEx) {
+            log.warn("Could not create sibling folder next to '{}' ({}) — falling back to temp directory",
+                    normalizedSource, parentEx.getMessage());
+            targetDir = Files.createTempDirectory("autodebug" + suffix);
+        }
+
+        return copyProjectInto(normalizedSource, targetDir);
+    }
+
     public static Path createIsolatedWorkingCopy(Path sourceRoot) throws IOException {
         Path normalizedSource = sourceRoot.toAbsolutePath().normalize();
         Path tempDir = Files.createTempDirectory("autodebug-repaired-");
+        return copyProjectInto(normalizedSource, tempDir);
+    }
+
+    private static Path copyProjectInto(Path normalizedSource, Path targetRoot) throws IOException {
         List<String> excludedDirs = new ArrayList<>();
         List<String> excludedFiles = new ArrayList<>();
 
-        log.info("Copying project from '{}' to isolated working copy '{}'", normalizedSource, tempDir);
+        log.info("Copying project from '{}' to isolated working copy '{}'", normalizedSource, targetRoot);
 
         try {
             Files.walkFileTree(normalizedSource, new SimpleFileVisitor<>() {
@@ -355,7 +777,7 @@ public class DefaultRepairEngine implements RepairEngine {
                         return FileVisitResult.SKIP_SUBTREE;
                     }
                     Path rel = normalizedSource.relativize(dir);
-                    Path targetDir = tempDir.resolve(rel);
+                    Path targetDir = targetRoot.resolve(rel);
                     if (!Files.exists(targetDir)) {
                         Files.createDirectories(targetDir);
                     }
@@ -371,7 +793,7 @@ public class DefaultRepairEngine implements RepairEngine {
                         return FileVisitResult.CONTINUE;
                     }
                     Path rel = normalizedSource.relativize(file);
-                    Path targetFile = tempDir.resolve(rel);
+                    Path targetFile = targetRoot.resolve(rel);
                     try {
                         Files.copy(file, targetFile, StandardCopyOption.REPLACE_EXISTING);
                     } catch (IOException copyEx) {
@@ -391,18 +813,18 @@ public class DefaultRepairEngine implements RepairEngine {
                         return FileVisitResult.CONTINUE;
                     }
                     log.error("Failed to access '{}' while copying to isolated directory '{}': {}",
-                            file, tempDir, exc.getMessage());
+                            file, targetRoot, exc.getMessage());
                     throw exc;
                 }
             });
         } catch (IOException e) {
-            deleteRecursivelyQuietly(tempDir);
+            deleteRecursivelyQuietly(targetRoot);
             throw e;
         }
 
         log.info("Isolated working copy ready: '{}' | Excluded directories ({}): {} | Excluded files ({}): {}",
-                tempDir, excludedDirs.size(), excludedDirs, excludedFiles.size(), excludedFiles);
-        return tempDir;
+                targetRoot, excludedDirs.size(), excludedDirs, excludedFiles.size(), excludedFiles);
+        return targetRoot;
     }
 
     public static void deleteRecursivelyQuietly(Path dir) {
@@ -414,11 +836,9 @@ public class DefaultRepairEngine implements RepairEngine {
                 try {
                     Files.deleteIfExists(path);
                 } catch (IOException ignored) {
-                    // Best-effort cleanup of temp directory
                 }
             });
         } catch (IOException ignored) {
-            // Best-effort cleanup of temp directory
         }
     }
 
@@ -459,15 +879,24 @@ public class DefaultRepairEngine implements RepairEngine {
         return s != null ? s.getName() : "NONE";
     }
 
-    private static boolean isStructuralCategory(BugIssue.Category category) {
-        return category == BugIssue.Category.RESOURCE_LEAK;
+    private static boolean isStructuralCategory(BugIssue issue) {
+        BugIssue.Category category = issue.getCategory();
+        if (category == BugIssue.Category.RESOURCE_LEAK
+                || category == BugIssue.Category.STYLE
+                || category == BugIssue.Category.NULL_POINTER) {
+            return true;
+        }
+        String desc = issue.getDescription() != null ? issue.getDescription() : "";
+        return desc.contains("Array index out of bounds") || desc.contains("Division by zero");
     }
 
-    private static String buildRepairSignature(Path isolatedFile, BugIssue issue, RepairStrategy strategy) {
+    private static String buildRepairSignature(Path isolatedFile, BugIssue issue, String strategyName) {
+        String normDesc = issue.getDescription() != null ? issue.getDescription().trim() : "";
         return isolatedFile.toAbsolutePath().normalize().toString().replace('\\', '/')
                 + ":" + issue.getLineNumber()
                 + ":" + issue.getCategory()
-                + ":" + strategy.getName();
+                + ":" + strategyName
+                + ":" + normDesc;
     }
 
     private static void markIssueOutcome(BugIssue issue,
@@ -495,7 +924,7 @@ public class DefaultRepairEngine implements RepairEngine {
             Files.writeString(temp, content, StandardCharsets.UTF_8);
             try {
                 Files.move(temp, target, StandardCopyOption.REPLACE_EXISTING, StandardCopyOption.ATOMIC_MOVE);
-            } catch (AtomicMoveNotSupportedException ex) {
+            } catch (AtomicMoveNotSupportedException | AccessDeniedException ex) {
                 Files.move(temp, target, StandardCopyOption.REPLACE_EXISTING);
             }
         } catch (IOException e) {
@@ -504,9 +933,6 @@ public class DefaultRepairEngine implements RepairEngine {
         }
     }
 
-    /**
-     * Resolves the corresponding file path in the isolated working directory.
-     */
     private Path resolveIsolatedPath(Path originalRoot, Path isolatedRoot, String filePathStr) {
         try {
             Path origPath = Path.of(filePathStr).toAbsolutePath().normalize();

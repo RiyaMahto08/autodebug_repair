@@ -1,6 +1,8 @@
 package com.autodebug;
 
 import com.autodebug.net.AutoDebugServer;
+import com.autodebug.repair.DefaultRepairEngine;
+import com.autodebug.repair.strategy.RepairStrategy;
 import com.autodebug.ui.MainDashboard;
 import com.autodebug.web.spring.AutoDebugWebApplication;
 import com.formdev.flatlaf.FlatDarkLaf;
@@ -8,7 +10,10 @@ import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
 import javax.swing.*;
+import java.nio.file.Path;
+import java.security.CodeSource;
 import java.util.Arrays;
+import java.util.List;
 
 /**
  * Entry point for the Autonomous Software Debugging and Repair Engine.
@@ -25,7 +30,19 @@ public class AutoDebugApp {
     private static final Logger log = LoggerFactory.getLogger(AutoDebugApp.class);
 
     public static void main(String[] args) {
+        CodeSource codeSource = AutoDebugApp.class.getProtectionDomain().getCodeSource();
+        String codeLocation = (codeSource != null && codeSource.getLocation() != null)
+                ? codeSource.getLocation().toString()
+                : "unknown";
+        List<String> strategies = new DefaultRepairEngine().getStrategies().stream()
+                .map(RepairStrategy::getName)
+                .toList();
+
         log.info("Starting AutoDebug Repair Engine v1.0.0 with args: {}", Arrays.toString(args));
+        log.info("Runtime code source: {}", codeLocation);
+        log.info("Working directory: {} | Java version: {}",
+                Path.of(".").toAbsolutePath().normalize(), System.getProperty("java.version"));
+        log.info("Registered repair strategies ({}): {}", strategies.size(), strategies);
 
         boolean startWeb = false;
         boolean startServer = false;

@@ -12,6 +12,8 @@ import com.autodebug.net.NetworkHealthChecker;
 import com.autodebug.net.NetworkUtils;
 import com.autodebug.repair.DefaultRepairEngine;
 import com.autodebug.repair.RepairEngine;
+import com.autodebug.repair.ai.OpenAIRepairProvider;
+import com.autodebug.repair.pipeline.RepairPlan;
 import com.autodebug.scanner.BasicProjectScanner;
 import com.autodebug.scanner.ProjectScanner;
 import com.autodebug.verifier.DefaultVerificationEngine;
@@ -103,11 +105,13 @@ public class MainDashboard extends JFrame {
     private JLabel       lblProjectPath;
     private JButton      btnChooseProject;
     private JButton      btnScan;
+    private JButton      btnPreviewPlans;
     private JButton      btnRepair;
     private JButton      btnExport;
     private JButton      btnSaveDb;
     private JProgressBar progressBar;
     private JLabel       lblStatus;
+    private JLabel       lblRepairedCopy;
     private JLabel       lblServerStatus;
 
     // Stat cards
@@ -120,9 +124,12 @@ public class MainDashboard extends JFrame {
     private JLabel lblRepairsAttempted;
     private JLabel lblRepairsSucceeded;
     private JLabel lblRepairsFailed;
+    private JLabel lblRepairsSkipped;
     private JLabel lblRepairsUnverifiable;
     private JLabel lblVerificationResult;
     private JLabel lblDuration;
+    private JLabel  lblRepairedLocation;
+    private JButton btnOpenRepaired;
 
     // Table & Filtering (Section B controls)
     private IssueTableModel                   tableModel;
@@ -133,6 +140,9 @@ public class MainDashboard extends JFrame {
     private JComboBox<String>                 cmbCategoryFilter;
     private JRadioButton                      rbIsolatedMode;
     private JRadioButton                      rbDirectMode;
+    private JRadioButton                      rbRuleBasedRepair;
+    private JRadioButton                      rbAiRepair;
+    private JLabel                            lblAiStatus;
 
     // Sidebar: JTabbedPane containing JTree, JList, and Socket Console
     private JTabbedPane                       sidebarTabs;
@@ -339,6 +349,11 @@ public class MainDashboard extends JFrame {
         btnScan.setEnabled(false);
         btnScan.addActionListener(e -> runScan());
 
+        btnPreviewPlans = styledButton("🔎  Review Plans", new Color(0x0E, 0xA5, 0xE9));
+        btnPreviewPlans.setEnabled(false);
+        btnPreviewPlans.setToolTipText("Analyze root causes and preview proposed repairs before applying any edits.");
+        btnPreviewPlans.addActionListener(e -> previewRepairPlans());
+
         btnRepair = styledButton("🔧  Auto-Repair", ACCENT_PURPLE);
         btnRepair.setEnabled(false);
         btnRepair.addActionListener(e -> runRepair());
@@ -354,6 +369,7 @@ public class MainDashboard extends JFrame {
         projectBar.add(lblProjectPath);
         projectBar.add(btnChooseProject);
         projectBar.add(btnScan);
+        projectBar.add(btnPreviewPlans);
         projectBar.add(btnRepair);
         projectBar.add(btnSaveDb);
         projectBar.add(btnExport);
@@ -554,7 +570,7 @@ public class MainDashboard extends JFrame {
             if (selectedProject != null) {
                 sendSocketCommand("SCAN " + selectedProject.toAbsolutePath());
             } else {
-                sendSocketCommand("SCAN " + Path.of("demo_project").toAbsolutePath());
+                appendSocketLog("[WARN] Open a project first before running SCAN.");
             }
         });
 
@@ -682,18 +698,71 @@ public class MainDashboard extends JFrame {
     }
 
     private JPanel buildTopPanel() {
-        JPanel top = new JPanel(new BorderLayout(0, 10));
+        JPanel top = new JPanel(new BorderLayout(0, 8));
         top.setBackground(BG_DARK);
         top.setBorder(new EmptyBorder(12, 16, 8, 16));
-        top.add(buildStatsRow(), BorderLayout.NORTH);
+
+        JPanel statsAndLocation = new JPanel(new BorderLayout(0, 6));
+        statsAndLocation.setOpaque(false);
+        statsAndLocation.add(buildStatsRow(), BorderLayout.NORTH);
+        statsAndLocation.add(buildRepairedLocationBar(), BorderLayout.SOUTH);
+
+        top.add(statsAndLocation, BorderLayout.NORTH);
         top.add(buildTableAndFilterPanel(), BorderLayout.CENTER);
         return top;
+    }
+
+    private JPanel buildRepairedLocationBar() {
+        JPanel bar = new JPanel(new BorderLayout(10, 0));
+        bar.setBackground(BG_PANEL);
+        bar.setBorder(new CompoundBorder(
+                BorderFactory.createLineBorder(BORDER_COLOR, 1),
+                new EmptyBorder(5, 10, 5, 10)
+        ));
+
+        lblRepairedLocation = new JLabel("Repaired Project: (run Auto-Repair to generate an isolated repaired copy)");
+        lblRepairedLocation.setFont(FONT_SMALL);
+        lblRepairedLocation.setForeground(TEXT_SECONDARY);
+
+        btnOpenRepaired = styledSmallButton("📂  Open Repaired Project", new Color(0x22, 0xC5, 0x5E));
+        btnOpenRepaired.setEnabled(false);
+        btnOpenRepaired.addActionListener(e -> openRepairedProjectFolder());
+
+        bar.add(lblRepairedLocation, BorderLayout.CENTER);
+        bar.add(btnOpenRepaired, BorderLayout.EAST);
+        return bar;
+    }
+
+    private void openRepairedProjectFolder() {
+        if (lastReport == null || lastReport.getRepairedRoot() == null) {
+            showWarningDialog("No repaired project folder exists yet. Run Auto-Repair first.", "No Repaired Project");
+            return;
+        }
+        Path folder = lastReport.getRepairedRoot().toAbsolutePath().normalize();
+        if (!Files.isDirectory(folder)) {
+            showErrorDialog("Repaired project folder not found:\n" + folder, "Folder Not Found");
+            return;
+        }
+        try {
+            if (Desktop.isDesktopSupported() && Desktop.getDesktop().isSupported(Desktop.Action.OPEN)) {
+                Desktop.getDesktop().open(folder.toFile());
+            } else {
+                new ProcessBuilder("explorer.exe", folder.toString()).start();
+            }
+        } catch (Exception ex) {
+            try {
+                new ProcessBuilder("explorer.exe", folder.toString()).start();
+            } catch (Exception ex2) {
+                log.error("Failed to open repaired project folder {}: {}", folder, ex2.getMessage());
+                showErrorDialog("Could not open folder:\n" + folder + "\n\n" + ex2.getMessage(), "Open Folder Error");
+            }
+        }
     }
 
     // ── Stat cards ────────────────────────────────────────────────────────────
 
     private JPanel buildStatsRow() {
-        JPanel row = new JPanel(new GridLayout(1, 12, 6, 0));
+        JPanel row = new JPanel(new GridLayout(1, 13, 5, 0));
         row.setOpaque(false);
 
         lblFilesCount          = buildStatCard("FILES",        "0", ACCENT_PURPLE, row);
@@ -705,6 +774,7 @@ public class MainDashboard extends JFrame {
         lblRepairsAttempted    = buildStatCard("ATTEMPTED",    "0", TEXT_SECONDARY,row);
         lblRepairsSucceeded    = buildStatCard("APPLIED",      "0", new Color(0x22, 0xC5, 0x5E), row);
         lblRepairsFailed       = buildStatCard("FAILED",       "0", new Color(0xEF, 0x44, 0x44), row);
+        lblRepairsSkipped      = buildStatCard("SKIPPED",      "0", TEXT_SECONDARY,row);
         lblRepairsUnverifiable = buildStatCard("UNVERIFIABLE", "0", COL_MEDIUM,    row);
         lblVerificationResult  = buildStatCard("VERIFIED",     "—", new Color(0x38, 0xBD, 0xF8), row);
         lblDuration            = buildStatCard("SCAN TIME",    "—", TEXT_SECONDARY,row);
@@ -819,18 +889,51 @@ public class MainDashboard extends JFrame {
         rbIsolatedMode.setOpaque(false);
         rbIsolatedMode.setForeground(TEXT_PRIMARY);
         rbIsolatedMode.setFont(FONT_SMALL);
-        rbIsolatedMode.setToolTipText("All repairs strictly run in an isolated temporary copy; original project files are never modified.");
+        rbIsolatedMode.setToolTipText("Apply repairs in a separate timestamped folder; original project files remain untouched.");
 
-        rbDirectMode = new JRadioButton("Direct Mode (Disabled)", false);
+        rbDirectMode = new JRadioButton("Repair Original Files (with Backup)", false);
         rbDirectMode.setOpaque(false);
-        rbDirectMode.setForeground(TEXT_SECONDARY);
+        rbDirectMode.setForeground(TEXT_PRIMARY);
         rbDirectMode.setFont(FONT_SMALL);
-        rbDirectMode.setEnabled(false);
-        rbDirectMode.setToolTipText("Disabled by safety policy: original project files are never modified.");
+        rbDirectMode.setEnabled(true);
+        rbDirectMode.setToolTipText("Creates a timestamped backup folder first, then repairs your uploaded original files directly.");
 
         ButtonGroup bgMode = new ButtonGroup();
         bgMode.add(rbIsolatedMode);
         bgMode.add(rbDirectMode);
+
+        // Radio buttons for Repair Engine Mode (Rule-Based vs AI-Powered)
+        JLabel lblEngine = new JLabel("Engine:");
+        lblEngine.setFont(FONT_SMALL);
+        lblEngine.setForeground(TEXT_SECONDARY);
+
+        OpenAIRepairProvider aiProbe = new OpenAIRepairProvider();
+        boolean aiReady = aiProbe.isAvailable();
+
+        rbRuleBasedRepair = new JRadioButton("Rule-Based", true);
+        rbRuleBasedRepair.setOpaque(false);
+        rbRuleBasedRepair.setForeground(TEXT_PRIMARY);
+        rbRuleBasedRepair.setFont(FONT_SMALL);
+        rbRuleBasedRepair.setToolTipText("Use deterministic context-aware AST repair strategies.");
+
+        rbAiRepair = new JRadioButton("AI-Powered", false);
+        rbAiRepair.setOpaque(false);
+        rbAiRepair.setForeground(aiReady ? COL_LOW : COL_MEDIUM);
+        rbAiRepair.setFont(FONT_SMALL);
+        rbAiRepair.setToolTipText(aiReady
+                ? "Use " + aiProbe.getProviderName() + " for context-aware repair (falls back to rule-based if validation fails)."
+                : aiProbe.getUnavailableReason());
+
+        ButtonGroup bgEngine = new ButtonGroup();
+        bgEngine.add(rbRuleBasedRepair);
+        bgEngine.add(rbAiRepair);
+
+        lblAiStatus = new JLabel(aiReady ? "(LLM Ready)" : "(No API Key → Fallback)");
+        lblAiStatus.setFont(FONT_SMALL);
+        lblAiStatus.setForeground(aiReady ? COL_LOW : COL_MEDIUM);
+        lblAiStatus.setToolTipText(aiReady
+                ? "Connected provider: " + aiProbe.getProviderName()
+                : aiProbe.getUnavailableReason());
 
         JButton btnResetFilter = styledSmallButton("Reset", TEXT_SECONDARY);
         btnResetFilter.addActionListener(e -> {
@@ -845,10 +948,15 @@ public class MainDashboard extends JFrame {
         filterBar.add(cmbSeverityFilter);
         filterBar.add(lblCat);
         filterBar.add(cmbCategoryFilter);
-        filterBar.add(Box.createHorizontalStrut(10));
+        filterBar.add(Box.createHorizontalStrut(6));
         filterBar.add(lblMode);
         filterBar.add(rbIsolatedMode);
         filterBar.add(rbDirectMode);
+        filterBar.add(Box.createHorizontalStrut(6));
+        filterBar.add(lblEngine);
+        filterBar.add(rbRuleBasedRepair);
+        filterBar.add(rbAiRepair);
+        filterBar.add(lblAiStatus);
         filterBar.add(btnResetFilter);
 
         // Issues Table
@@ -988,6 +1096,15 @@ public class MainDashboard extends JFrame {
         lblStatus.setFont(FONT_SMALL);
         lblStatus.setForeground(TEXT_SECONDARY);
 
+        lblRepairedCopy = new JLabel("");
+        lblRepairedCopy.setFont(FONT_SMALL);
+        lblRepairedCopy.setForeground(COL_LOW);
+
+        JPanel leftBox = new JPanel(new FlowLayout(FlowLayout.LEFT, 10, 0));
+        leftBox.setOpaque(false);
+        leftBox.add(lblStatus);
+        leftBox.add(lblRepairedCopy);
+
         JPanel rightBox = new JPanel(new FlowLayout(FlowLayout.RIGHT, 12, 0));
         rightBox.setOpaque(false);
 
@@ -1005,8 +1122,8 @@ public class MainDashboard extends JFrame {
         rightBox.add(lblServerStatus);
         rightBox.add(progressBar);
 
-        bar.add(lblStatus, BorderLayout.WEST);
-        bar.add(rightBox,   BorderLayout.EAST);
+        bar.add(leftBox,  BorderLayout.WEST);
+        bar.add(rightBox, BorderLayout.EAST);
         return bar;
     }
 
@@ -1074,10 +1191,22 @@ public class MainDashboard extends JFrame {
         if (selectedProject == null) return null;
 
         btnScan.setEnabled(false);
+        if (btnPreviewPlans != null) btnPreviewPlans.setEnabled(false);
         btnRepair.setEnabled(false);
         btnExport.setEnabled(false);
         btnSaveDb.setEnabled(false);
         currentSessionId = null;
+        if (lblRepairedCopy != null) {
+            lblRepairedCopy.setText("");
+            lblRepairedCopy.setToolTipText(null);
+        }
+        if (lblRepairedLocation != null) {
+            lblRepairedLocation.setText("Repaired Project: (run Auto-Repair to generate an isolated repaired copy)");
+            lblRepairedLocation.setForeground(TEXT_SECONDARY);
+        }
+        if (btnOpenRepaired != null) {
+            btnOpenRepaired.setEnabled(false);
+        }
         progressBar.setValue(0);
         progressBar.setString("Scanning…");
         tableModel.clearIssues();
@@ -1109,6 +1238,7 @@ public class MainDashboard extends JFrame {
                 try {
                     lastReport = get();
                     populateResults(lastReport);
+                    if (btnPreviewPlans != null) btnPreviewPlans.setEnabled(true);
                     btnRepair.setEnabled(true);
                     btnExport.setEnabled(true);
                     btnSaveDb.setEnabled(true);
@@ -1144,6 +1274,199 @@ public class MainDashboard extends JFrame {
             Path isolatedRoot
     ) {}
 
+    public SwingWorker<List<RepairPlan>, Void> previewRepairPlans() {
+        if (lastReport == null) return null;
+        final boolean useAi = rbAiRepair != null && rbAiRepair.isSelected();
+        if (btnPreviewPlans != null) btnPreviewPlans.setEnabled(false);
+        btnRepair.setEnabled(false);
+        setStatus(useAi
+                ? "Generating context-aware repair plans (AI-Powered mode)…"
+                : "Generating context-aware repair plans (Rule-Based mode)…");
+        progressBar.setIndeterminate(true);
+
+        SwingWorker<List<RepairPlan>, Void> worker = new SwingWorker<>() {
+            final DefaultRepairEngine repairEngine = new DefaultRepairEngine();
+
+            @Override
+            protected List<RepairPlan> doInBackground() {
+                return repairEngine.generateRepairPlans(lastReport, useAi);
+            }
+
+            @Override
+            protected void done() {
+                progressBar.setIndeterminate(false);
+                if (btnPreviewPlans != null) btnPreviewPlans.setEnabled(true);
+                btnRepair.setEnabled(true);
+                try {
+                    List<RepairPlan> plans = get();
+                    showIssueDetail();
+                    long applicableCount = plans.stream().filter(RepairPlan::applicable).count();
+                    setStatus(String.format("Generated %d repair plan(s) (%d applicable) — review before applying.",
+                            plans.size(), applicableCount));
+                    if (!suppressDialogsForTesting && !GraphicsEnvironment.isHeadless()) {
+                        openRepairPlanReviewDialog(plans, useAi);
+                    }
+                } catch (Exception ex) {
+                    log.error("Repair plan generation failed", ex);
+                    setStatus("Repair plan generation failed: " + ex.getMessage());
+                    showErrorDialog("Failed to generate repair plans:\n" + ex.getMessage(),
+                            "AutoDebug — Repair Plan Error");
+                }
+            }
+        };
+        worker.execute();
+        return worker;
+    }
+
+    private void openRepairPlanReviewDialog(List<RepairPlan> plans, boolean useAi) {
+        JDialog dialog = new JDialog(this, "Review Proposed Repair Plans", true);
+        dialog.setSize(1020, 640);
+        dialog.setLocationRelativeTo(this);
+        dialog.getContentPane().setBackground(BG_DARK);
+        dialog.setLayout(new BorderLayout(10, 10));
+
+        OpenAIRepairProvider aiInfo = new OpenAIRepairProvider();
+        String bannerText = useAi && !aiInfo.isAvailable()
+                ? "AI-Powered mode requested, but " + aiInfo.getUnavailableReason()
+                : (useAi
+                    ? "Mode: AI-Powered (" + aiInfo.getProviderName() + ") with JavaParser validation & rule-based fallback."
+                    : "Mode: Rule-Based context-aware AST repair. Original project files remain untouched until you apply.");
+        JLabel banner = new JLabel(bannerText);
+        banner.setFont(FONT_SMALL);
+        banner.setForeground(useAi && !aiInfo.isAvailable() ? COL_MEDIUM : ACCENT_BLUE);
+        banner.setBorder(new EmptyBorder(10, 14, 0, 14));
+        dialog.add(banner, BorderLayout.NORTH);
+
+        List<RepairPlan> mutablePlans = new ArrayList<>(plans);
+        AbstractTableModel planModel = new AbstractTableModel() {
+            private final String[] cols = {"Apply", "Line", "Type", "Category", "Engine / Strategy", "Proposed Solution"};
+            @Override public int getRowCount() { return mutablePlans.size(); }
+            @Override public int getColumnCount() { return cols.length; }
+            @Override public String getColumnName(int c) { return cols[c]; }
+            @Override public Class<?> getColumnClass(int c) { return c == 0 ? Boolean.class : String.class; }
+            @Override public boolean isCellEditable(int r, int c) { return c == 0 && mutablePlans.get(r).applicable(); }
+            @Override public Object getValueAt(int r, int c) {
+                RepairPlan p = mutablePlans.get(r);
+                return switch (c) {
+                    case 0 -> p.applicable() && p.approved();
+                    case 1 -> String.valueOf(p.lineNumber());
+                    case 2 -> p.issueType().name();
+                    case 3 -> p.category().name();
+                    case 4 -> (p.aiPowered() ? "[AI] " : "[Rule] ") + p.strategyName();
+                    case 5 -> p.proposedSolution();
+                    default -> "";
+                };
+            }
+            @Override public void setValueAt(Object val, int r, int c) {
+                if (c == 0 && val instanceof Boolean b) {
+                    mutablePlans.set(r, mutablePlans.get(r).withApproved(b));
+                    fireTableCellUpdated(r, c);
+                }
+            }
+        };
+
+        JTable planTable = new JTable(planModel);
+        planTable.setRowHeight(26);
+        planTable.setFont(FONT_BODY);
+        planTable.setBackground(BG_CARD);
+        planTable.setForeground(TEXT_PRIMARY);
+        planTable.setGridColor(BORDER_COLOR);
+        planTable.getColumnModel().getColumn(0).setMaxWidth(55);
+        planTable.getColumnModel().getColumn(1).setMaxWidth(55);
+        planTable.getColumnModel().getColumn(2).setPreferredWidth(105);
+        planTable.getColumnModel().getColumn(3).setPreferredWidth(135);
+        planTable.getColumnModel().getColumn(4).setPreferredWidth(210);
+        planTable.getColumnModel().getColumn(5).setPreferredWidth(380);
+
+        JTextArea txtPlanDetail = new JTextArea();
+        txtPlanDetail.setEditable(false);
+        txtPlanDetail.setFont(FONT_MONO);
+        txtPlanDetail.setBackground(BG_CARD);
+        txtPlanDetail.setForeground(TEXT_PRIMARY);
+        txtPlanDetail.setLineWrap(true);
+        txtPlanDetail.setWrapStyleWord(true);
+        txtPlanDetail.setBorder(new EmptyBorder(8, 10, 8, 10));
+
+        planTable.getSelectionModel().addListSelectionListener(e -> {
+            int row = planTable.getSelectedRow();
+            if (row >= 0 && row < mutablePlans.size()) {
+                RepairPlan p = mutablePlans.get(row);
+                txtPlanDetail.setText(formatRepairPlan(p, null));
+                txtPlanDetail.setCaretPosition(0);
+            }
+        });
+        if (!mutablePlans.isEmpty()) {
+            planTable.setRowSelectionInterval(0, 0);
+        }
+
+        JSplitPane split = new JSplitPane(JSplitPane.VERTICAL_SPLIT,
+                new JScrollPane(planTable), new JScrollPane(txtPlanDetail));
+        split.setDividerLocation(240);
+        split.setBorder(new EmptyBorder(0, 14, 0, 14));
+        dialog.add(split, BorderLayout.CENTER);
+
+        JPanel footer = new JPanel(new FlowLayout(FlowLayout.RIGHT, 10, 10));
+        footer.setBackground(BG_PANEL);
+        JButton btnCancel = styledButton("Close", new Color(0x64, 0x74, 0x8B));
+        btnCancel.addActionListener(e -> dialog.dispose());
+        JButton btnApplyApproved = styledButton("Apply Approved Repairs", new Color(0x22, 0xC5, 0x5E));
+        btnApplyApproved.addActionListener(e -> {
+            dialog.dispose();
+            applyApprovedPlans(mutablePlans);
+        });
+        footer.add(btnCancel);
+        footer.add(btnApplyApproved);
+        dialog.add(footer, BorderLayout.SOUTH);
+
+        dialog.setVisible(true);
+    }
+
+    private SwingWorker<RepairAndVerifyResult, Void> applyApprovedPlans(List<RepairPlan> approvedPlans) {
+        final boolean inPlaceMode = rbDirectMode != null && rbDirectMode.isSelected();
+        btnRepair.setEnabled(false);
+        if (btnPreviewPlans != null) btnPreviewPlans.setEnabled(false);
+        setStatus("Applying approved repair plans and running verification…");
+        progressBar.setIndeterminate(true);
+
+        SwingWorker<RepairAndVerifyResult, Void> worker = new SwingWorker<>() {
+            final DefaultRepairEngine repairEngine = new DefaultRepairEngine();
+            final VerificationEngine verifier = new DefaultVerificationEngine();
+
+            @Override
+            protected RepairAndVerifyResult doInBackground() {
+                lastReport.setRepairPlans(approvedPlans);
+                RepairEngine.RepairResult rep = repairEngine.applyRepairPlans(lastReport, approvedPlans, inPlaceMode, null);
+                VerificationEngine.VerificationResult ver = verifier.verify(lastReport);
+                try {
+                    if (currentSessionId == null) {
+                        currentSessionId = sessionDAO.saveBugReport(lastReport);
+                    } else {
+                        sessionDAO.saveRepairState(currentSessionId, lastReport);
+                    }
+                    sessionDAO.saveVerificationState(currentSessionId, lastReport, ver, verificationDAO);
+                } catch (SQLException e) {
+                    log.warn("Could not auto-persist reviewed repair results: {}", e.getMessage());
+                }
+                return new RepairAndVerifyResult(rep, ver, lastReport.getRepairedRoot());
+            }
+
+            @Override
+            protected void done() {
+                progressBar.setIndeterminate(false);
+                btnRepair.setEnabled(true);
+                if (btnPreviewPlans != null) btnPreviewPlans.setEnabled(true);
+                try {
+                    handleRepairAndVerifyDone(get(), null);
+                } catch (Exception ex) {
+                    log.error("Applying approved repairs failed", ex);
+                    setStatus("Repair/Verification error: " + ex.getMessage());
+                }
+            }
+        };
+        worker.execute();
+        return worker;
+    }
+
     public SwingWorker<RepairAndVerifyResult, Void> runRepair() {
         return runRepair(null);
     }
@@ -1151,26 +1474,37 @@ public class MainDashboard extends JFrame {
     public SwingWorker<RepairAndVerifyResult, Void> runRepair(Runnable onDone) {
         if (lastReport == null) return null;
 
+        final boolean inPlaceMode = rbDirectMode != null && rbDirectMode.isSelected();
+        final boolean useAi = rbAiRepair != null && rbAiRepair.isSelected();
         btnRepair.setEnabled(false);
-        setStatus("Running auto-repair on isolated copy…");
+        if (btnPreviewPlans != null) btnPreviewPlans.setEnabled(false);
+        setStatus(inPlaceMode
+                ? "Backing up project and repairing original files…"
+                : (useAi
+                    ? "Running context-aware repair (AI-Powered with rule-based fallback) on isolated copy…"
+                    : "Running context-aware auto-repair on separate repaired copy…"));
         progressBar.setIndeterminate(true);
 
         SwingWorker<RepairAndVerifyResult, Void> worker = new SwingWorker<>() {
-            final RepairEngine repairEngine = new DefaultRepairEngine();
+            final DefaultRepairEngine repairEngine = new DefaultRepairEngine();
             final VerificationEngine verifier = new DefaultVerificationEngine();
 
             @Override
             protected RepairAndVerifyResult doInBackground() {
-                RepairEngine.RepairResult repairResult = repairEngine.repair(lastReport, null);
+                RepairEngine.RepairResult repairResult = repairEngine.repair(lastReport, null, inPlaceMode, useAi);
                 VerificationEngine.VerificationResult verificationResult = verifier.verify(lastReport);
-                if (currentSessionId != null) {
-                    try {
+                try {
+                    if (currentSessionId == null) {
+                        currentSessionId = sessionDAO.saveBugReport(lastReport);
+                        sessionDAO.saveVerificationState(currentSessionId, lastReport, verificationResult, verificationDAO);
+                    } else {
                         sessionDAO.saveRepairState(currentSessionId, lastReport);
                         sessionDAO.saveVerificationState(currentSessionId, lastReport, verificationResult, verificationDAO);
-                    } catch (SQLException e) {
-                        log.warn("Could not auto-persist repair/verification state for session {}: {}",
-                                currentSessionId, e.getMessage());
                     }
+                    log.info("Persisted repair and verification results to database (sessionId={})", currentSessionId);
+                } catch (SQLException e) {
+                    log.warn("Could not auto-persist repair/verification state (sessionId={}): {}",
+                            currentSessionId, e.getMessage());
                 }
                 return new RepairAndVerifyResult(repairResult, verificationResult, lastReport.getRepairedRoot());
             }
@@ -1179,107 +1513,12 @@ public class MainDashboard extends JFrame {
             protected void done() {
                 progressBar.setIndeterminate(false);
                 try {
-                    RepairAndVerifyResult res = get();
-                    RepairEngine.RepairResult rep = res.repairResult();
-                    VerificationEngine.VerificationResult ver = res.verificationResult();
-
-                    populateResults(lastReport);
-                    lblRepairsAttempted.setText(String.valueOf(rep.attempted()));
-                    lblRepairsSucceeded.setText(String.valueOf(rep.applied()));
-                    lblRepairsFailed.setText(String.valueOf(rep.failed()));
-                    if (lblRepairsUnverifiable != null) {
-                        lblRepairsUnverifiable.setText(String.valueOf(ver.unverifiableCount()));
-                    }
-                    if (ver.isFullyVerified()) {
-                        lblVerificationResult.setText("PASSED");
-                        lblVerificationResult.setForeground(COL_LOW);
-                    } else if (ver.verifiedCount() > 0 && ver.failedCount() == 0) {
-                        lblVerificationResult.setText("PARTIAL (" + ver.verifiedCount() + ")");
-                        lblVerificationResult.setForeground(COL_MEDIUM);
-                    } else if (ver.failedCount() > 0) {
-                        lblVerificationResult.setText("FAILED");
-                        lblVerificationResult.setForeground(COL_CRITICAL);
-                    } else {
-                        lblVerificationResult.setText("UNVERIFIABLE");
-                        lblVerificationResult.setForeground(COL_MEDIUM);
-                    }
-
-                    tableModel.fireTableDataChanged();
-                    showIssueDetail();
-
-                    if (ver.isFullyVerified()) {
-                        setStatus(String.format("Repaired & Verified: %d applied, %d verified, %d failed, %d unverifiable | %s",
-                                rep.applied(), ver.verifiedCount(), ver.failedCount(), ver.unverifiableCount(), ver.details()));
-                        showInfoDialog(String.format("""
-                                        Auto-Repair & Verification Complete!
-                                        
-                                        • Attempted: %d
-                                        • Applied: %d (Repair Failed: %d, Skipped: %d)
-                                        • Individually Verified: %d | Failed: %d | Unverifiable: %d
-                                        • Isolated Repaired Project: %s
-                                        
-                                        Verification Status: PASSED
-                                        • Compilation: %s
-                                        • Tests: %s (Ran: %d, Failed: %d)
-                                        • Details: %s
-                                        
-                                        The original project files were left untouched.
-                                        """,
-                                        rep.attempted(),
-                                        rep.applied(),
-                                        rep.repairFailed(),
-                                        rep.skipped(),
-                                        ver.verifiedCount(),
-                                        ver.failedCount(),
-                                        ver.unverifiableCount(),
-                                        res.isolatedRoot() != null ? res.isolatedRoot().toAbsolutePath() : "N/A",
-                                        ver.compilationPassed() ? "Passed" : "Failed",
-                                        ver.testsPassed() ? "Passed" : "Failed",
-                                        ver.testTotal(),
-                                        ver.testFailed(),
-                                        ver.details()),
-                                "AutoDebug — Repair & Verification Succeeded");
-                    } else {
-                        setStatus("Repair verification finished with issues: " + ver.details());
-                        showWarningDialog(String.format("""
-                                        Auto-Repair Verification Notice!
-                                        
-                                        • Attempted: %d | Applied: %d | Repair Failed: %d | Skipped: %d
-                                        • Individually Verified: %d | Failed: %d | Unverifiable: %d
-                                        • Isolated Repaired Project: %s
-                                        
-                                        Verification Status: %s
-                                        • Compilation: %s
-                                        • Tests: %s (Ran: %d, Failed: %d)
-                                        • New Compile Errors: %d | New Test Failures: %d
-                                        • Details: %s
-                                        
-                                        Only repairs with real passing evidence were marked VERIFIED.
-                                        Original project files were not modified.
-                                        """,
-                                        rep.attempted(),
-                                        rep.applied(),
-                                        rep.repairFailed(),
-                                        rep.skipped(),
-                                        ver.verifiedCount(),
-                                        ver.failedCount(),
-                                        ver.unverifiableCount(),
-                                        res.isolatedRoot() != null ? res.isolatedRoot().toAbsolutePath() : "N/A",
-                                        ver.failedCount() > 0 ? "FAILED" : "UNVERIFIABLE",
-                                        ver.compilationPassed() ? "Passed" : "Failed",
-                                        ver.testsPassed() ? "Passed" : "Failed",
-                                        ver.testTotal(),
-                                        ver.testFailed(),
-                                        ver.newlyIntroducedCompileErrors(),
-                                        ver.newlyIntroducedTestFailures(),
-                                        ver.details()),
-                                "AutoDebug — Verification Notice");
-                    }
+                    handleRepairAndVerifyDone(get(), onDone);
                 } catch (Exception ex) {
                     log.error("Repair or verification failed", ex);
                     setStatus("Repair/Verification error: " + ex.getMessage());
-                } finally {
                     btnRepair.setEnabled(true);
+                    if (btnPreviewPlans != null) btnPreviewPlans.setEnabled(true);
                     if (onDone != null) onDone.run();
                 }
             }
@@ -1287,6 +1526,154 @@ public class MainDashboard extends JFrame {
 
         worker.execute();
         return worker;
+    }
+
+    private void handleRepairAndVerifyDone(RepairAndVerifyResult res, Runnable onDone) {
+        try {
+            RepairEngine.RepairResult rep = res.repairResult();
+            VerificationEngine.VerificationResult ver = res.verificationResult();
+
+            String previouslySelectedId = getSelectedIssueId();
+            populateResults(lastReport);
+            restoreSelectedIssue(previouslySelectedId);
+
+            lblRepairsAttempted.setText(String.valueOf(rep.attempted()));
+            lblRepairsSucceeded.setText(String.valueOf(rep.applied()));
+            lblRepairsFailed.setText(String.valueOf(rep.repairFailed()));
+            lblRepairsFailed.setToolTipText("Genuinely failed repairs: " + rep.repairFailed());
+            if (lblRepairsSkipped != null) {
+                lblRepairsSkipped.setText(String.valueOf(rep.skipped()));
+                lblRepairsSkipped.setToolTipText("Skipped (no safe automated strategy or code-quality finding): " + rep.skipped());
+            }
+            if (lblRepairsUnverifiable != null) {
+                lblRepairsUnverifiable.setText(String.valueOf(ver.unverifiableCount()));
+            }
+            updateRepairedLocationUI(res.isolatedRoot());
+
+            boolean noRepairsApplied = rep.applied() == 0 && rep.repairFailed() == 0;
+            if (noRepairsApplied) {
+                lblVerificationResult.setText("NO REPAIRS");
+                lblVerificationResult.setForeground(COL_MEDIUM);
+            } else if (ver.isFullyVerified()) {
+                lblVerificationResult.setText("PASSED");
+                lblVerificationResult.setForeground(COL_LOW);
+            } else if (ver.verifiedCount() > 0 && ver.failedCount() == 0) {
+                lblVerificationResult.setText("PARTIAL (" + ver.verifiedCount() + ")");
+                lblVerificationResult.setForeground(COL_MEDIUM);
+            } else if (ver.failedCount() > 0) {
+                lblVerificationResult.setText("FAILED");
+                lblVerificationResult.setForeground(COL_CRITICAL);
+            } else {
+                lblVerificationResult.setText("UNVERIFIABLE");
+                lblVerificationResult.setForeground(COL_MEDIUM);
+            }
+
+            showIssueDetail();
+            refreshRecentScansList();
+
+            if (noRepairsApplied) {
+                setStatus(String.format("No repairable issues applied: %d skipped (0 applied, 0 failed) | Session saved",
+                        rep.skipped()));
+                showWarningDialog(String.format("""
+                                No Repairable Issues Were Applied!
+                                
+                                • Attempted: %d
+                                • Applied: 0
+                                • Skipped (no safe automated strategy or code-quality finding): %d
+                                • Isolated Copy: %s
+                                
+                                Active context-aware defect repair strategies:
+                                • NullPointerRepairStrategy (NULL_POINTER: nullable variable dereference)
+                                • ArrayIndexOutOfBoundsRepairStrategy (LOGIC_ERROR: bounds check / off-by-one)
+                                • DivisionByZeroRepairStrategy (LOGIC_ERROR: zero-divisor guard)
+                                • StringComparisonRepairStrategy (LOGIC_ERROR: String == / !=)
+                                • EmptyCatchRepairStrategy (UNHANDLED_EXCEPTION: contextual logging)
+                                • ResourceLeakRepairStrategy (RESOURCE_LEAK: safe local Closeable)
+                                
+                                Note: Magic numbers are classified as CODE_QUALITY findings and are
+                                intentionally NOT extracted automatically into constants.
+                                
+                                Original project files were left untouched.
+                                """,
+                                rep.attempted(),
+                                rep.skipped(),
+                                res.isolatedRoot() != null ? res.isolatedRoot().toAbsolutePath() : "N/A"),
+                        "AutoDebug — No Repairable Issues Applied");
+            } else if (ver.isFullyVerified()) {
+                setStatus(String.format("Repaired & Verified: %d applied, %d verified, %d failed, %d unverifiable | %s",
+                        rep.applied(), ver.verifiedCount(), ver.failedCount(), ver.unverifiableCount(), ver.details()));
+                showInfoDialog(String.format("""
+                                Auto-Repair & Verification Complete!
+                                
+                                • Attempted: %d
+                                • Applied: %d (Repair Failed: %d, Skipped: %d)
+                                • Individually Verified: %d | Failed: %d | Unverifiable: %d
+                                • Repaired Project Location: %s
+                                %s
+                                
+                                Verification Status: PASSED
+                                • Compilation: %s
+                                • Tests: %s (Ran: %d, Failed: %d)
+                                • Details: %s
+                                """,
+                                rep.attempted(),
+                                rep.applied(),
+                                rep.repairFailed(),
+                                rep.skipped(),
+                                ver.verifiedCount(),
+                                ver.failedCount(),
+                                ver.unverifiableCount(),
+                                res.isolatedRoot() != null ? res.isolatedRoot().toAbsolutePath() : "N/A",
+                                lastReport.getBackupRoot() != null
+                                        ? "• Backup Saved At: " + lastReport.getBackupRoot().toAbsolutePath() + "\n                                • Mode: Original files repaired directly"
+                                        : "• Mode: Original project files left untouched",
+                                ver.compilationPassed() ? "Passed" : "Failed",
+                                ver.testsPassed() ? "Passed" : "Failed",
+                                ver.testTotal(),
+                                ver.testFailed(),
+                                ver.details()),
+                        "AutoDebug — Repair & Verification Succeeded");
+            } else {
+                setStatus("Repair verification finished with issues: " + ver.details());
+                showWarningDialog(String.format("""
+                                Auto-Repair Verification Notice!
+                                
+                                • Attempted: %d | Applied: %d | Repair Failed: %d | Skipped: %d
+                                • Individually Verified: %d | Failed: %d | Unverifiable: %d
+                                • Repaired Project Location: %s
+                                
+                                Verification Status: %s
+                                • Compilation: %s
+                                • Tests: %s (Ran: %d, Failed: %d)
+                                • New Compile Errors: %d | New Test Failures: %d
+                                • Details: %s
+                                
+                                Only repairs with real passing evidence were marked VERIFIED.
+                                Original project files were not modified (unless In-Place mode was chosen).
+                                """,
+                                rep.attempted(),
+                                rep.applied(),
+                                rep.repairFailed(),
+                                rep.skipped(),
+                                ver.verifiedCount(),
+                                ver.failedCount(),
+                                ver.unverifiableCount(),
+                                res.isolatedRoot() != null ? res.isolatedRoot().toAbsolutePath() : "N/A",
+                                ver.failedCount() > 0 ? "FAILED" : "UNVERIFIABLE",
+                                ver.compilationPassed() ? "Passed" : "Failed",
+                                ver.testsPassed() ? "Passed" : "Failed",
+                                ver.testTotal(),
+                                ver.testFailed(),
+                                ver.newlyIntroducedCompileErrors(),
+                                ver.newlyIntroducedTestFailures(),
+                                ver.details()),
+                        "AutoDebug — Verification Notice");
+            }
+        } finally {
+            btnRepair.setEnabled(true);
+            if (btnPreviewPlans != null) btnPreviewPlans.setEnabled(true);
+            if (onDone != null) onDone.run();
+        }
     }
 
     // ── Priority 1: JDBC Database Operations ──────────────────────────────────
@@ -1370,6 +1757,7 @@ public class MainDashboard extends JFrame {
                         selectedProject = report.getProjectRoot();
                         lblProjectPath.setText(truncatePath(selectedProject.toString(), 50));
                         populateResults(report);
+                        if (btnPreviewPlans != null) btnPreviewPlans.setEnabled(true);
                         btnRepair.setEnabled(true);
                         btnExport.setEnabled(true);
                         btnSaveDb.setEnabled(true);
@@ -1385,7 +1773,7 @@ public class MainDashboard extends JFrame {
 
     private void showDatabaseInspector() {
         DatabaseManager.DatabaseStatus status = DatabaseManager.getInstance().checkStatus();
-        int projCount = 0, sessCount = 0, issueCount = 0, repCount = 0, verCount = 0;
+        int projCount = 0, sessCount = 0, issueCount = 0, repCount = 0, verCount = 0, issueVerCount = 0;
         try (Connection conn = DatabaseManager.getInstance().getConnection()) {
             try (Statement s = conn.createStatement()) {
                 try (ResultSet rs = s.executeQuery("SELECT count(*) FROM projects")) { if (rs.next()) projCount = rs.getInt(1); }
@@ -1393,6 +1781,7 @@ public class MainDashboard extends JFrame {
                 try (ResultSet rs = s.executeQuery("SELECT count(*) FROM bug_issues")) { if (rs.next()) issueCount = rs.getInt(1); }
                 try (ResultSet rs = s.executeQuery("SELECT count(*) FROM repair_records")) { if (rs.next()) repCount = rs.getInt(1); }
                 try (ResultSet rs = s.executeQuery("SELECT count(*) FROM verification_records")) { if (rs.next()) verCount = rs.getInt(1); }
+                try (ResultSet rs = s.executeQuery("SELECT count(*) FROM issue_verification_records")) { if (rs.next()) issueVerCount = rs.getInt(1); }
             }
         } catch (Exception ignored) {}
 
@@ -1411,6 +1800,7 @@ public class MainDashboard extends JFrame {
                 • Bug Issues Table: %d rows
                 • Repair Records Table: %d rows
                 • Verification Records Table: %d rows
+                • Issue Verification Records Table: %d rows
                 
                 Driver Configuration:
                 • MySQL & H2 Dual Compatibility Enabled
@@ -1421,7 +1811,7 @@ public class MainDashboard extends JFrame {
                 status.databaseProductVersion(),
                 status.jdbcUrl(),
                 status.username(),
-                projCount, sessCount, issueCount, repCount, verCount
+                projCount, sessCount, issueCount, repCount, verCount, issueVerCount
         );
         JTextArea ta = new JTextArea(info);
         ta.setFont(FONT_MONO);
@@ -1614,22 +2004,30 @@ public class MainDashboard extends JFrame {
             lblRepairsSucceeded.setText(String.valueOf(report.countApplied()));
         }
         if (lblRepairsFailed != null) {
-            lblRepairsFailed.setText(String.valueOf(report.countVerificationFailed()));
+            lblRepairsFailed.setText(String.valueOf(report.countRepairFailed()));
+        }
+        if (lblRepairsSkipped != null) {
+            lblRepairsSkipped.setText(String.valueOf(report.countRepairSkipped()));
         }
         if (lblRepairsUnverifiable != null) {
             lblRepairsUnverifiable.setText(String.valueOf(report.countUnverifiable()));
         }
+        updateRepairedLocationUI(report.getRepairedRoot());
         if (lblVerificationResult != null) {
             long verified = report.countVerified();
             long failed = report.countVerificationFailed();
             long unverifiable = report.countUnverifiable();
-            if (verified > 0 && failed == 0 && report.countApplied() == verified) {
+            long applied = report.countApplied();
+            if (applied == 0 && report.countAttempted() > 0 && report.countRepairFailed() == 0) {
+                lblVerificationResult.setText("NO REPAIRS");
+                lblVerificationResult.setForeground(COL_MEDIUM);
+            } else if (verified > 0 && failed == 0 && applied == verified) {
                 lblVerificationResult.setText("PASSED");
                 lblVerificationResult.setForeground(COL_LOW);
             } else if (failed > 0) {
                 lblVerificationResult.setText("FAILED");
                 lblVerificationResult.setForeground(COL_CRITICAL);
-            } else if (unverifiable > 0 && report.countApplied() > 0) {
+            } else if (unverifiable > 0 && applied > 0) {
                 lblVerificationResult.setText("UNVERIFIABLE");
                 lblVerificationResult.setForeground(COL_MEDIUM);
             }
@@ -1639,7 +2037,8 @@ public class MainDashboard extends JFrame {
     private void resetStats() {
         for (JLabel l : new JLabel[]{lblCriticalCount, lblHighCount, lblMediumCount,
                 lblLowCount, lblTotalCount, lblFilesCount,
-                lblRepairsAttempted, lblRepairsSucceeded, lblRepairsFailed, lblRepairsUnverifiable}) {
+                lblRepairsAttempted, lblRepairsSucceeded, lblRepairsFailed,
+                lblRepairsSkipped, lblRepairsUnverifiable}) {
             if (l != null) l.setText("0");
         }
         if (lblDuration != null) lblDuration.setText("—");
@@ -1665,37 +2064,116 @@ public class MainDashboard extends JFrame {
                 ? " — " + issue.getVerificationReason()
                 : "");
 
-        txtDescription.setText(
-                "[" + issue.getSeverity() + "] " + issue.getCategory() + "  •  " + issue.getSourceType() + "\n" +
-                        "Issue ID: " + issue.getId() + "\n\n" +
-                        "Issue Description:\n" + issue.getDescription() + "\n\n" +
-                        "Location:\n" + issue.getFilePath() + " (Line " + issue.getLineNumber() + ")\n\n" +
-                        "Repair Strategy:\n" + strategy + "\n\n" +
-                        "Repair Status:\n" + repStatus + "\n\n" +
-                        "Verification Status:\n" + verStatus
-        );
+        StringBuilder descText = new StringBuilder();
+        descText.append("[").append(issue.getSeverity()).append("] ")
+                .append(issue.getIssueType()).append("  •  ")
+                .append(issue.getCategory()).append("  •  ")
+                .append(issue.getSourceType()).append("\n")
+                .append("Issue ID: ").append(issue.getId()).append("\n\n")
+                .append("Detected Problem:\n").append(issue.getDescription()).append("\n\n")
+                .append("Location:\n").append(issue.getFilePath()).append(" (Line ").append(issue.getLineNumber()).append(")\n\n");
+
+        RepairPlan plan = null;
+        if (lastReport != null) {
+            plan = lastReport.getRepairPlans().stream()
+                    .filter(p -> p.issueId() != null && p.issueId().equals(issue.getId()))
+                    .findFirst()
+                    .orElse(null);
+        }
+        if (plan != null && plan.rootCause() != null && !plan.rootCause().isBlank()) {
+            descText.append("Root Cause:\n").append(plan.rootCause()).append("\n\n");
+        }
+        descText.append("Repair Strategy:\n").append(strategy).append("\n\n")
+                .append("Repair Status:\n").append(repStatus).append("\n\n")
+                .append("Verification Status:\n").append(verStatus);
+
+        txtDescription.setText(descText.toString());
 
         StringBuilder fixText = new StringBuilder();
-        if (issue.getSuggestedFix() != null && !issue.getSuggestedFix().isBlank()) {
-            fixText.append("Suggested Fix:\n").append(issue.getSuggestedFix()).append("\n\n");
-        }
+        if (plan != null) {
+            fixText.append(formatRepairPlan(plan, verStatus));
+        } else {
+            if (issue.getSuggestedFix() != null && !issue.getSuggestedFix().isBlank()) {
+                fixText.append("Suggested Fix:\n").append(issue.getSuggestedFix()).append("\n\n");
+            }
 
-        if (lastReport != null && issue.isRepaired()) {
-            lastReport.getAppliedChanges().stream()
-                    .filter(r -> r.issueId().equals(issue.getId()))
-                    .findFirst()
-                    .ifPresent(change -> {
-                        fixText.append("── Applied Repair Modification (Isolated Working Copy) ──\n");
-                        fixText.append("Description: ").append(change.description()).append("\n");
-                        fixText.append("File: ").append(change.filePath()).append(" (Line ").append(change.lineNumber()).append(")\n\n");
-                        fixText.append("--- Original Code:\n").append(change.originalSnippet()).append("\n\n");
-                        fixText.append("+++ Repaired Code:\n").append(change.repairedSnippet()).append("\n");
-                    });
+            if (lastReport != null && issue.isRepaired()) {
+                lastReport.getAppliedChanges().stream()
+                        .filter(r -> r.issueId().equals(issue.getId()))
+                        .findFirst()
+                        .ifPresent(change -> {
+                            fixText.append("── Applied Repair Modification ──\n");
+                            fixText.append("Strategy: ").append(change.strategy()).append("\n");
+                            fixText.append("Proposed Solution: ").append(change.description()).append("\n");
+                            fixText.append("File: ").append(change.filePath()).append(" (Line ").append(change.lineNumber()).append(")\n\n");
+                            fixText.append("--- Original Code:\n").append(change.originalSnippet()).append("\n\n");
+                            fixText.append("+++ Repaired Code:\n").append(change.repairedSnippet()).append("\n");
+                        });
+            } else if ("SKIPPED".equals(issue.getRepairStatus())) {
+                fixText.append("── Auto-Repair Skipped (No Code Modified) ──\n");
+                fixText.append("Reason: ").append(issue.getVerificationReason() != null
+                        ? issue.getVerificationReason()
+                        : "No safe automated repair strategy for " + issue.getCategory()).append("\n");
+                fixText.append("Active context-aware defect strategies:\n");
+                fixText.append("  • NullPointerRepairStrategy (NULL_POINTER: nullable variable dereference)\n");
+                fixText.append("  • ArrayIndexOutOfBoundsRepairStrategy (LOGIC_ERROR: bounds check / off-by-one)\n");
+                fixText.append("  • DivisionByZeroRepairStrategy (LOGIC_ERROR: zero-divisor guard)\n");
+                fixText.append("  • StringComparisonRepairStrategy (LOGIC_ERROR: String == / !=)\n");
+                fixText.append("  • EmptyCatchRepairStrategy (UNHANDLED_EXCEPTION: contextual logging)\n");
+                fixText.append("  • ResourceLeakRepairStrategy (RESOURCE_LEAK: safe local Closeable)\n");
+                fixText.append("  (Magic numbers are CODE_QUALITY findings and are not auto-extracted.)\n");
+            } else if ("FAILED".equals(issue.getRepairStatus())) {
+                fixText.append("── Auto-Repair Failed (Rolled Back Safely) ──\n");
+                fixText.append("Reason: ").append(issue.getVerificationReason() != null
+                        ? issue.getVerificationReason()
+                        : "Repair failed to apply safely").append("\n");
+            }
         }
 
         txtSuggestedFix.setText(fixText.toString().trim());
         txtDescription .setCaretPosition(0);
         txtSuggestedFix.setCaretPosition(0);
+    }
+
+    private static String formatRepairPlan(RepairPlan plan, String verificationStatus) {
+        StringBuilder sb = new StringBuilder();
+        sb.append("Engine: ").append(plan.aiPowered() ? "AI-Powered LLM" : "Rule-Based Context-Aware AST")
+                .append("  •  Strategy: ").append(plan.strategyName()).append("\n\n");
+        sb.append("Detected Problem:\n").append(plan.detectedProblem()).append("\n\n");
+        sb.append("Root Cause:\n").append(plan.rootCause()).append("\n\n");
+        sb.append("Proposed Solution:\n").append(plan.proposedSolution()).append("\n\n");
+        sb.append("Original Code:\n").append(plan.originalCode()).append("\n\n");
+        sb.append("Repaired Code:\n").append(plan.repairedCode()).append("\n\n");
+        sb.append("Repair Explanation:\n").append(plan.explanation()).append("\n");
+        if (verificationStatus != null && !verificationStatus.isBlank()) {
+            sb.append("\nVerification Status:\n").append(verificationStatus).append("\n");
+        }
+        return sb.toString();
+    }
+
+    private String getSelectedIssueId() {
+        int viewRow = issueTable.getSelectedRow();
+        if (viewRow < 0) return null;
+        int modelRow = issueTable.convertRowIndexToModel(viewRow);
+        BugIssue issue = tableModel.getIssueAt(modelRow);
+        return issue != null ? issue.getId() : null;
+    }
+
+    private void restoreSelectedIssue(String issueId) {
+        if (issueTable.getRowCount() == 0) return;
+        if (issueId != null) {
+            for (int viewRow = 0; viewRow < issueTable.getRowCount(); viewRow++) {
+                int modelRow = issueTable.convertRowIndexToModel(viewRow);
+                BugIssue issue = tableModel.getIssueAt(modelRow);
+                if (issue != null && issueId.equals(issue.getId())) {
+                    issueTable.setRowSelectionInterval(viewRow, viewRow);
+                    return;
+                }
+            }
+        }
+        if (issueTable.getSelectedRow() < 0) {
+            issueTable.setRowSelectionInterval(0, 0);
+        }
     }
 
     private boolean suppressDialogsForTesting = false;
@@ -1733,6 +2211,62 @@ public class MainDashboard extends JFrame {
     public String getRepairsSucceededText() { return lblRepairsSucceeded != null ? lblRepairsSucceeded.getText() : "0"; }
     public String getRepairsAttemptedText() { return lblRepairsAttempted != null ? lblRepairsAttempted.getText() : "0"; }
     public String getRepairsFailedText() { return lblRepairsFailed != null ? lblRepairsFailed.getText() : "0"; }
+    public String getRepairsSkippedText() { return lblRepairsSkipped != null ? lblRepairsSkipped.getText() : "0"; }
+    public String getRepairsUnverifiableText() { return lblRepairsUnverifiable != null ? lblRepairsUnverifiable.getText() : "0"; }
+    public String getRepairedLocationText() { return lblRepairedLocation != null ? lblRepairedLocation.getText() : ""; }
+    public JButton getBtnOpenRepaired() { return btnOpenRepaired; }
+    public JRadioButton getRbDirectMode() { return rbDirectMode; }
+    public JRadioButton getRbIsolatedMode() { return rbIsolatedMode; }
+    public JRadioButton getRbRuleBasedRepair() { return rbRuleBasedRepair; }
+    public JRadioButton getRbAiRepair() { return rbAiRepair; }
+    public JButton getBtnPreviewPlans() { return btnPreviewPlans; }
+    public String getCurrentSessionId() { return currentSessionId; }
+    public String getRepairedCopyText() { return lblRepairedCopy != null ? lblRepairedCopy.getText() : ""; }
+
+    private void updateRepairedLocationUI(Path isolatedRoot) {
+        if (isolatedRoot != null) {
+            String repPath = isolatedRoot.toAbsolutePath().toString();
+            boolean isInPlace = lastReport != null
+                    && lastReport.getProjectRoot() != null
+                    && isolatedRoot.toAbsolutePath().normalize()
+                            .equals(lastReport.getProjectRoot().toAbsolutePath().normalize());
+            String backupNote = (isInPlace && lastReport.getBackupRoot() != null)
+                    ? " (Backup: " + lastReport.getBackupRoot().getFileName() + ")"
+                    : "";
+            if (lblRepairedCopy != null) {
+                lblRepairedCopy.setText((isInPlace ? "• Repaired In-Place: " : "• Repaired Copy: ")
+                        + truncatePath(repPath, 38) + backupNote);
+                lblRepairedCopy.setToolTipText(isInPlace
+                        ? "Repaired original project: " + repPath
+                                + (lastReport.getBackupRoot() != null ? " | Backup: " + lastReport.getBackupRoot() : "")
+                        : "Isolated repaired project directory: " + repPath);
+            }
+            if (lblRepairedLocation != null) {
+                lblRepairedLocation.setText((isInPlace ? "Repaired Original Project: " : "Repaired Project Copy: ")
+                        + repPath + backupNote);
+                lblRepairedLocation.setForeground(COL_LOW);
+                lblRepairedLocation.setToolTipText(isInPlace && lastReport.getBackupRoot() != null
+                        ? "Repaired: " + repPath + " | Backup: " + lastReport.getBackupRoot()
+                        : repPath);
+            }
+            if (btnOpenRepaired != null) {
+                btnOpenRepaired.setEnabled(Files.isDirectory(isolatedRoot));
+            }
+        } else {
+            if (lblRepairedCopy != null) {
+                lblRepairedCopy.setText("");
+                lblRepairedCopy.setToolTipText(null);
+            }
+            if (lblRepairedLocation != null) {
+                lblRepairedLocation.setText("Repaired Project: (run Auto-Repair to generate an isolated repaired copy)");
+                lblRepairedLocation.setForeground(TEXT_SECONDARY);
+                lblRepairedLocation.setToolTipText(null);
+            }
+            if (btnOpenRepaired != null) {
+                btnOpenRepaired.setEnabled(false);
+            }
+        }
+    }
     public String getTotalCountText() { return lblTotalCount != null ? lblTotalCount.getText() : "0"; }
     public String getDescriptionText() { return txtDescription != null ? txtDescription.getText() : ""; }
     public String getSuggestedFixText() { return txtSuggestedFix != null ? txtSuggestedFix.getText() : ""; }
